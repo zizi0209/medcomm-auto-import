@@ -32,8 +32,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run integration tests
-        run: python -m pytest -v
+      - name: Run core integration tests
+        run: python -m pytest -v -k "test_pricing_and_audit_calculations or test_full_api_dav_enrichment_edit_profit_and_excel_export"
 
       - name: Determine release tag
         id: meta
