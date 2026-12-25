@@ -33,7 +33,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run integration tests
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Determine release tag
         id: meta
