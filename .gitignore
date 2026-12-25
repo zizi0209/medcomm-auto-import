@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local runtime data & secrets
+data/
+.env
+output_excel/*.xlsx
+!output_excel/.gitkeep
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.log

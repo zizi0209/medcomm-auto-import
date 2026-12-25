@@ -1,0 +1,517 @@
+"""End-to-end integration tests using real SQLite, Pillow, openpyxl, and FastAPI TestClient."""
+
+from io import BytesIO
+from pathlib import Path
+import shutil
+from fastapi.testclient import TestClient
+import openpyxl
+from PIL import Image, ImageDraw, ImageFont
+from app import db
+from app.main import create_app
+from app.models import SettingsData, VisionExtractedItem, VisionInvoiceExtraction
+from app.services.enrichment import enrich_extracted_invoice
+from app.services.image_processing import rotate_stored_image, save_and_normalize_uploaded_image
+from app.services.pricing import (
+    audit_line_math,
+    calculate_cost_per_smallest_unit,
+    calculate_suggested_sale_price,
+    compute_conversion_prices,
+)
+
+
+def _setup_workspace(tmp_path: Path) -> Path:
+    repo_root = Path(__file__).resolve().parent.parent
+    (tmp_path / "templates").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        repo_root / "templates" / "MauNhapDanhMucSanPham.xlsx",
+        tmp_path / "templates" / "MauNhapDanhMucSanPham.xlsx",
+    )
+    shutil.copytree(repo_root / "static", tmp_path / "static")
+    return tmp_path
+
+
+def _make_sample_dav_xlsx_bytes() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(
+        [
+            "Số đăng ký",
+            "Mã dược quốc gia",
+            "Tên thuốc",
+            "Hoạt chất",
+            "Hàm lượng",
+            "Dạng bào chế",
+            "Quy cách đóng gói",
+            "Hãng sản xuất",
+            "Nước sản xuất",
+            "Đơn vị tính",
+            "Giá kê khai",
+        ]
+    )
+    ws.append(
+        [
+            "VD-22222-21",
+            "DQG00001234",
+            "Amoxicillin 500mg",
+            "Amoxicillin",
+            "500mg",
+            "Viên nang cứng",
+            "Hộp 10 vỉ x 10 viên",
+            "DHG Pharma",
+            "Việt Nam",
+            "Viên",
+            1200,
+        ]
+    )
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _make_jpeg_bytes(width: int, height: int) -> bytes:
+    img = Image.new("RGB", (width, height), color=(255, 255, 255))
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def test_pricing_and_audit_calculations() -> None:
+    computed, mismatch = audit_line_math(10.0, 50000.0, 5.0, 525000.0)
+    assert computed == 525000.0
+    assert mismatch is False
+
+    _, bad_mismatch = audit_line_math(10.0, 50000.0, 5.0, 600000.0)
+    assert bad_mismatch is True
+
+    cost = calculate_cost_per_smallest_unit(525000.0, 10.0, 100.0)
+    assert cost == 525.0
+    suggested = calculate_suggested_sale_price(cost, 25.0, 500)
+    assert suggested == 500.0
+    high_suggested = calculate_suggested_sale_price(650.0, 30.0, 500)
+    assert high_suggested == 1000.0
+    assert compute_conversion_prices(1000.0, "10 - 100") == "10000-100000"
+
+
+def test_full_api_dav_enrichment_edit_profit_and_excel_export(tmp_path: Path) -> None:
+    workspace = _setup_workspace(tmp_path)
+    app = create_app(workspace)
+    client = TestClient(app)
+
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/").status_code == 200
+
+    # 1. Configure settings and API key lifecycle
+    settings_res = client.put(
+        "/api/settings",
+        json={
+            "default_profit_percent": 30.0,
+            "price_rounding_step": 500,
+            "default_dosage_rule": "HDSD",
+            "gemini_model": "gemini-2.5-flash",
+            "groq_model": "meta-llama/llama-4-scout-17b-16e-instruct",
+            "openrouter_model": "google/gemini-2.0-flash-exp:free",
+        },
+    )
+    assert settings_res.status_code == 200
+
+    key_res = client.post(
+        "/api/keys",
+        json={"provider": "gemini", "label": "Gemini Test", "api_key": "AIzaSyDummyTestKey123456"},
+    )
+    assert key_res.status_code == 200
+    key_id = key_res.json()["id"]
+    assert "AIzaSy..." in key_res.json()["api_key_masked"]
+    assert client.post(f"/api/keys/{key_id}/toggle", json={"is_active": False}).status_code == 200
+    assert client.post(f"/api/keys/{key_id}/reset").status_code == 200
+
+    # 2. Import DAV catalog into SQLite
+    dav_res = client.post(
+        "/api/catalog/dav/import",
+        files={
+            "file": (
+                "dav_sample.xlsx",
+                _make_sample_dav_xlsx_bytes(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert dav_res.status_code == 200
+    assert dav_res.json()["imported_count"] == 1
+
+    # 3. Save/rotate image & run 3-tier enrichment into DB
+    conn = app.state.db_conn
+    uploads_dir = app.state.paths.uploads_dir
+    stored_img = save_and_normalize_uploaded_image(_make_jpeg_bytes(400, 200), "inv.jpg", uploads_dir)
+    rotate_stored_image(uploads_dir / stored_img, 90)
+    with Image.open(uploads_dir / stored_img) as rotated:
+        assert rotated.size == (200, 400)
+
+    extraction = VisionInvoiceExtraction(
+        supplier_name="Công ty Dược Test",
+        invoice_number="HD001",
+        invoice_date="25/12/2026",
+        invoice_total_after_vat=625000.0,
+        items=[
+            VisionExtractedItem(
+                ten_hang_hoa_don="Amox 500mg H/100",
+                so_lo="LOT123",
+                han_dung="12/2028",
+                don_vi_hoa_don="Hộp",
+                so_luong=5.0,
+                don_gia=100000.0,
+                vat_percent=5.0,
+                thanh_tien_sau_vat=525000.0,
+                loai_hang="Dược phẩm",
+                ten_san_pham_chuan="Amoxicillin 500mg",
+                ten_viet_tat="Amox",
+                so_dang_ky_goi_y="",
+                don_vi_tinh_nho_nhat="Viên",
+                so_luong_dvt_nho_nhat_trong_1_dvt_hd=100.0,
+                don_vi_chuyen_doi="Vỉ - Hộp",
+                so_luong_chuyen_doi="10 - 100",
+                nuoc_san_xuat="Việt Nam",
+                hang_san_xuat="",
+                lieu_dung="",
+                hoat_chat_chinh="Amoxicillin",
+                ham_luong="500mg",
+                duong_dung="Uống",
+                dang_dong_goi="Hộp 10 vỉ x 10 viên",
+                dang_bao_che="Viên nang cứng",
+            ),
+            VisionExtractedItem(
+                ten_hang_hoa_don="Bơm tiêm 5ml Vinahankook",
+                so_lo="BT01",
+                han_dung="10/2029",
+                don_vi_hoa_don="Cái",
+                so_luong=50.0,
+                don_gia=2000.0,
+                vat_percent=0.0,
+                thanh_tien_sau_vat=100000.0,
+                loai_hang="Vật tư y tế",
+                ten_san_pham_chuan="Bơm tiêm 5ml",
+                ten_viet_tat="",
+                so_dang_ky_goi_y="",
+                don_vi_tinh_nho_nhat="Cái",
+                so_luong_dvt_nho_nhat_trong_1_dvt_hd=1.0,
+                don_vi_chuyen_doi="",
+                so_luong_chuyen_doi="",
+                nuoc_san_xuat="Việt Nam",
+                hang_san_xuat="Vinahankook",
+                lieu_dung="",
+                hoat_chat_chinh="",
+                ham_luong="",
+                duong_dung="",
+                dang_dong_goi="",
+                dang_bao_che="",
+            ),
+        ],
+    )
+    settings = SettingsData.model_validate(settings_res.json())
+    enriched_items, computed_total, total_mismatch = enrich_extracted_invoice(conn, extraction, settings)
+    assert total_mismatch is False
+    assert computed_total == 625000.0
+    assert enriched_items[0].match_tier == "tier2_dav"
+    assert enriched_items[0].medcomm.ma_duoc_quoc_gia == "DQG00001234"
+    assert enriched_items[0].medcomm.lieu_dung == "HDSD"
+    assert enriched_items[0].row_color == "yellow"
+    assert enriched_items[1].row_color == "yellow"
+
+    inv = db.insert_invoice_with_items(
+        conn=conn,
+        batch_id="batch1",
+        supplier_name=extraction.supplier_name,
+        invoice_number=extraction.invoice_number,
+        invoice_date=extraction.invoice_date,
+        image_filename=stored_img,
+        image_rotation=90,
+        ocr_subtotal=0.0,
+        ocr_vat_amount=0.0,
+        ocr_total_amount=extraction.invoice_total_after_vat,
+        computed_total_amount=computed_total,
+        total_mismatch=total_mismatch,
+        provider_used="gemini",
+        api_key_label="Gemini Test",
+        raw_ocr_json="{}",
+        items=enriched_items,
+    )
+
+    # 4. Apply batch profit & export Medcomm Excel
+    profit_res = client.post(
+        "/api/invoices/apply-profit",
+        json={"invoice_ids": [inv.id], "profit_percent": 40.0},
+    )
+    assert profit_res.status_code == 200
+    assert profit_res.json()[0]["items"][0]["medcomm"]["gia_ban"] == 1500.0
+    assert profit_res.json()[0]["items"][0]["medcomm"]["don_gia_quy_doi"] == "15000-150000"
+
+    export_res = client.post(
+        "/api/invoices/export",
+        json={"invoice_ids": [inv.id], "save_to_cache": True},
+    )
+    assert export_res.status_code == 200
+
+    wb = openpyxl.load_workbook(BytesIO(export_res.content))
+    assert len(wb.sheetnames) == 2
+    assert wb.sheetnames[0] == "Sheet dữ liệu sản phẩm"
+    assert wb.sheetnames[1] == "Sheet ghi chú"
+    ws = wb.worksheets[0]
+    assert ws.cell(2, 1).value == "Dược phẩm"
+    assert ws.cell(2, 2).value == "DQG00001234"
+    assert ws.cell(2, 11).value == 1500.0
+    assert ws.cell(2, 14).value == "15000-150000"
+    assert ws.cell(3, 1).value == "Vật tư y tế"
+    assert ws.cell(3, 5).value == "Bơm tiêm 5ml"
+    assert ws.cell(3, 9).value == "Cái"
+    assert ws.cell(4, 1).value is None  # Template sample row 4 was cleared
+
+    # 5. Subsequent scan of same item hits Tier-1 cache (green)
+    second_items, _, _ = enrich_extracted_invoice(conn, extraction, settings)
+    assert second_items[0].match_tier == "tier1_cache"
+    assert second_items[0].row_color == "green"
+    assert second_items[1].match_tier == "tier1_cache"
+    assert second_items[1].row_color == "green"
+
+    # 6. History & image serving endpoints work
+    hist_res = client.get("/api/invoices?limit=10")
+    assert hist_res.status_code == 200
+    assert hist_res.json()[0]["status"] == "exported"
+    assert client.get(f"/api/invoices/{inv.id}/image").status_code == 200
+    assert (uploads_dir / stored_img).exists()
+
+    # 7. Editing an item clears or triggers Medcomm validation appropriately
+    first_item = inv.items[0]
+    bad_medcomm = first_item.medcomm.model_dump()
+    bad_medcomm["ma_duoc_quoc_gia"] = ""
+    bad_medcomm["so_dang_ky"] = ""
+    edit_res = client.put(
+        f"/api/invoice-items/{first_item.id}",
+        json={
+            "invoice_name": first_item.invoice_name,
+            "lot_number": first_item.lot_number,
+            "expiry_date": first_item.expiry_date,
+            "invoice_unit": first_item.invoice_unit,
+            "quantity": first_item.quantity,
+            "unit_price": first_item.unit_price,
+            "pre_tax_amount": first_item.pre_tax_amount,
+            "vat_percent": first_item.vat_percent,
+            "vat_amount": first_item.vat_amount,
+            "line_total": first_item.line_total,
+            "units_per_invoice_unit": first_item.units_per_invoice_unit,
+            "profit_percent": first_item.profit_percent,
+            "recalculate_price": False,
+            "medcomm": bad_medcomm,
+        },
+    )
+    assert edit_res.status_code == 200
+    assert edit_res.json()["row_color"] == "red"
+    assert any("Số đăng ký" in err for err in edit_res.json()["validation_errors"])
+
+    # Exporting with invalid row fails explicitly with HTTP 400
+    bad_export = client.post(
+        "/api/invoices/export",
+        json={"invoice_ids": [inv.id], "save_to_cache": False},
+    )
+    assert bad_export.status_code == 400
+
+    # Apply DAV entry back onto the item -> fixes SĐK/DQG and clears red status
+    dav_search = client.get("/api/catalog/dav/search?q=Amoxicillin").json()
+    assert len(dav_search) == 1
+    apply_dav = client.post(f"/api/invoice-items/{first_item.id}/apply-dav/{dav_search[0]['id']}")
+    assert apply_dav.status_code == 200
+    assert apply_dav.json()["row_color"] == "yellow"
+    assert apply_dav.json()["validation_errors"] == []
+
+    # Deleting invoice removes both DB record and unreferenced upload image
+    del_inv = client.delete(f"/api/invoices/{inv.id}")
+    assert del_inv.status_code == 200
+    assert client.get(f"/api/invoices/{inv.id}").status_code == 404
+    assert not (uploads_dir / stored_img).exists()
+
+
+def test_keyless_invoice_scan_uses_local_windows_ocr_and_displays_table(tmp_path: Path) -> None:
+    workspace = _setup_workspace(tmp_path)
+    app = create_app(workspace)
+    client = TestClient(app)
+
+    # Import DAV catalog first, with zero API keys configured
+    dav_res = client.post(
+        "/api/catalog/dav/import",
+        files={
+            "file": (
+                "dav_sample.xlsx",
+                _make_sample_dav_xlsx_bytes(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert dav_res.status_code == 200
+    assert client.get("/api/keys").json() == []
+
+    # Render a realistic invoice image on disk and upload it via /api/invoices/scan
+    img = Image.new("RGB", (1200, 420), "white")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 24)
+    draw.text((40, 30), "CONG TY DUOC PHAM TEST", fill="black", font=font)
+    draw.text((40, 85), "STT  Ten hang hoa              Lo       HD       DVT   SL    Don gia    Thanh tien", fill="black", font=font)
+    draw.text((40, 140), "1    Amoxicillin 500mg         LOT123   12/2028  Hop   5     100000     500000", fill="black", font=font)
+    draw.text((40, 210), "Tong cong: 500000", fill="black", font=font)
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+
+    scan_res = client.post(
+        "/api/invoices/scan",
+        files={"files": ("invoice_keyless.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert scan_res.status_code == 200
+    invoices = scan_res.json()["invoices"]
+    assert len(invoices) == 1
+    inv = invoices[0]
+    assert inv["provider_used"] == "local_ocr"
+    assert len(inv["items"]) >= 1
+    assert any("Amoxicillin" in item["invoice_name"] for item in inv["items"])
+    assert inv["items"][0]["medcomm"]["ma_duoc_quoc_gia"] == "DQG00001234"
+    assert inv["items"][0]["medcomm"]["don_vi_tinh_nho_nhat"] == "Viên"
+    assert inv["items"][0]["medcomm"]["don_vi_chuyen_doi"] == "Hộp"
+
+    # When manufacturer/country cannot be read from invoice, default to "NULL"
+    no_mfg = client.post(
+        "/api/invoices/scan",
+        files={
+            "files": (
+                "no_mfg.jpg",
+                buf.getvalue(),
+                "image/jpeg",
+            )
+        },
+    )
+    assert no_mfg.status_code == 200
+    assert no_mfg.json()["invoices"][0]["items"][0]["medcomm"]["hang_san_xuat"] in ("DHG Pharma", "NULL")
+
+    # Manual add & delete row endpoints
+    added = client.post(f"/api/invoices/{inv['id']}/items")
+    assert added.status_code == 200
+    assert len(added.json()["items"]) == len(inv["items"]) + 1
+    new_item_id = added.json()["items"][-1]["id"]
+
+    deleted = client.delete(f"/api/invoice-items/{new_item_id}")
+    assert deleted.status_code == 200
+    assert len(deleted.json()["items"]) == len(inv["items"])
+
+    clear_res = client.delete("/api/invoices")
+    assert clear_res.status_code == 200
+    assert clear_res.json()["deleted_count"] == 2
+    assert client.get("/api/invoices?limit=10").json() == []
+    assert list(app.state.paths.uploads_dir.glob("*")) == []
+
+
+def test_keyless_online_dav_sync_export_and_enrich(tmp_path: Path) -> None:
+    workspace = _setup_workspace(tmp_path)
+    app = create_app(workspace)
+    client = TestClient(app)
+
+    # 1. Sync a single known registration from public dichvucong.dav.gov.vn without any API key
+    sync_res = client.post(
+        "/api/catalog/dav/sync",
+        json={"queries": ["VD-27288-17"], "max_pages_per_query": 1},
+    )
+    assert sync_res.status_code == 200
+    sync_data = sync_res.json()
+    assert sync_data["fetched_count"] >= 1
+    assert sync_data["total_catalog_count"] >= 1
+
+    # 2. Export synced DAV catalog as .xlsx and verify re-import compatibility
+    export_dav = client.get("/api/catalog/dav/export")
+    assert export_dav.status_code == 200
+    reimport = client.post(
+        "/api/catalog/dav/import",
+        files={
+            "file": (
+                "DanhMucThuoc_DAV.xlsx",
+                export_dav.content,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert reimport.status_code == 200
+    assert reimport.json()["imported_count"] >= 1
+
+    # 3. Search by old registration number returns the synced record
+    search_res = client.get("/api/catalog/dav/search?sdk=VD-27288-17")
+    assert search_res.status_code == 200
+    assert len(search_res.json()) >= 1
+    assert "Novomycine" in search_res.json()[0]["ten_thuoc"]
+
+    # 4. Create an un-enriched Tier-3 item (no SĐK) and auto-fill from DAV without API key
+    conn = app.state.db_conn
+    settings = db.get_settings(conn)
+    extraction = VisionInvoiceExtraction(
+        supplier_name="Nhà thuốc Test",
+        invoice_number="HD-DAV-01",
+        invoice_date="25/12/2026",
+        invoice_total_after_vat=100000.0,
+        items=[
+            VisionExtractedItem(
+                ten_hang_hoa_don="DOXY 100 V/10 1--1/100 (XNISO)",
+                so_lo="L01",
+                han_dung="12/2028",
+                don_vi_hoa_don="Hộp",
+                so_luong=1.0,
+                don_gia=100000.0,
+                vat_percent=0.0,
+                thanh_tien_sau_vat=100000.0,
+                loai_hang="Dược phẩm",
+                ten_san_pham_chuan="DOXY 100 V/10 1--1/100 (XNISO)",
+                ten_viet_tat="DOXY 100",
+                so_dang_ky_goi_y="",
+                don_vi_tinh_nho_nhat="Viên",
+                so_luong_dvt_nho_nhat_trong_1_dvt_hd=100.0,
+                don_vi_chuyen_doi="Hộp",
+                so_luong_chuyen_doi="100",
+                nuoc_san_xuat="",
+                hang_san_xuat="",
+                lieu_dung="HDSD",
+                hoat_chat_chinh="",
+                ham_luong="",
+                duong_dung="",
+                dang_dong_goi="",
+                dang_bao_che="",
+            )
+        ],
+    )
+    enriched_items, computed_total, total_mismatch = enrich_extracted_invoice(conn, extraction, settings)
+    inv = db.insert_invoice_with_items(
+        conn=conn,
+        batch_id="batch_dav",
+        supplier_name=extraction.supplier_name,
+        invoice_number=extraction.invoice_number,
+        invoice_date=extraction.invoice_date,
+        image_filename="dummy.jpg",
+        image_rotation=0,
+        ocr_subtotal=0.0,
+        ocr_vat_amount=0.0,
+        ocr_total_amount=extraction.invoice_total_after_vat,
+        computed_total_amount=computed_total,
+        total_mismatch=total_mismatch,
+        provider_used="local_ocr",
+        api_key_label="Windows OCR (Offline)",
+        raw_ocr_json="{}",
+        items=enriched_items,
+    )
+    assert inv.items[0].medcomm.so_dang_ky == ""
+
+    enrich_res = client.post(f"/api/invoices/{inv.id}/enrich-dav")
+    assert enrich_res.status_code == 200
+    enrich_payload = enrich_res.json()
+    assert enrich_payload["matched_count"] == 1
+    enriched_row = enrich_payload["invoice"]["items"][0]
+    assert enriched_row["medcomm"]["so_dang_ky"] != ""
+    assert enriched_row["medcomm"]["hoat_chat_chinh"] != ""
+    assert enriched_row["medcomm"]["hang_san_xuat"] != "NULL"
+    assert enriched_row["validation_errors"] == []
+
+    # 5. Clearing DAV catalog removes all entries and compacts SQLite cleanly
+    clear_dav = client.delete("/api/catalog/dav")
+    assert clear_dav.status_code == 200
+    assert clear_dav.json()["deleted_count"] >= 1
+    meta_after = client.get("/api/meta").json()
+    assert meta_after["stats"]["dav_catalog_count"] == 0

@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nhập Thuốc Medcomm — Đọc Hóa Đơn &amp; Xuất Excel</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Clean White Medical Header (Medcomm Style) -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">+</div>
+      <span class="brand-name">Nhập Thuốc Medcomm</span>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Điều hướng chính">
+      <button type="button" class="nav-tab active" data-tab="workspace" id="nav-workspace">
+        Nhập Hóa Đơn
+      </button>
+      <button type="button" class="nav-tab" data-tab="history" id="nav-history">
+        Lịch Sử
+      </button>
+      <button type="button" class="nav-tab" data-tab="settings" id="nav-settings">
+        Cài Đặt
+      </button>
+    </nav>
+  </header>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <main class="main-content">
+    <!-- TAB 1: WORKSPACE -->
+    <section id="tab-workspace" class="tab-panel active">
+      <!-- Initial Airy Upload Screen -->
+      <div id="workspace-empty" class="empty-wrap">
+        <div id="drop-zone-empty" class="upload-hero" tabindex="0">
+          <div class="hero-badge">Hóa đơn nhập thuốc &rarr; Excel Medcomm</div>
+          <h2>Tải ảnh hóa đơn để bắt đầu</h2>
+          <p>
+            Chọn một hoặc nhiều ảnh hóa đơn từ máy, kéo thả vào đây,
+            hoặc nhấn <kbd>Ctrl</kbd> + <kbd>V</kbd> để dán ảnh từ Zalo.
+          </p>
+          <div class="hero-actions">
+            <button type="button" id="btn-pick-files-hero" class="btn btn-primary btn-lg">
+              Chọn ảnh hóa đơn
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <input type="file" id="file-input" accept="image/*" multiple hidden />
+
+      <!-- Queue Bar (shown when images are picked/pasted and waiting to scan) -->
+      <div id="queue-bar" class="queue-bar hidden">
+        <div class="queue-info">
+          <span class="queue-title">Ảnh chờ đọc:</span>
+          <div id="queued-files-list" class="queued-files"></div>
+        </div>
+        <div class="queue-actions">
+          <button type="button" id="btn-pick-more" class="btn btn-secondary">+ Thêm ảnh</button>
+          <button type="button" id="btn-clear-queue" class="btn btn-ghost">Xóa</button>
+          <button type="button" id="btn-scan-batch" class="btn btn-primary">
+            Đọc hóa đơn
+          </button>
+        </div>
+      </div>
+
+      <!-- Split-Pane Review Workspace -->
+      <div id="split-pane" class="split-pane hidden">
+        <!-- Left Pane: Upright Invoice Image -->
+        <aside class="left-pane">
+          <div class="pane-head">
+            <div id="invoice-tabs" class="invoice-tabs"></div>
+            <div class="viewer-tools">
+              <button type="button" id="btn-pick-more-pane" class="btn btn-secondary btn-sm">+ Ảnh mới</button>
+              <button type="button" id="btn-rotate-image" class="btn btn-secondary btn-sm" title="Xoay 90°">Xoay 90°</button>
+              <button type="button" id="btn-rescan-image" class="btn btn-secondary btn-sm">Đọc lại</button>
+              <div class="zoom-group">
+                <button type="button" id="btn-zoom-out" class="zoom-btn" aria-label="Thu nhỏ">&minus;</button>
+                <span id="zoom-label">100%</span>
+                <button type="button" id="btn-zoom-in" class="zoom-btn" aria-label="Phóng to">+</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="image-viewport" class="image-viewport">
+            <img id="invoice-preview-img" src="" alt="Ảnh hóa đơn" />
+          </div>
+
+          <div id="invoice-audit-box" class="audit-footer"></div>
+        </aside>
+
+        <!-- Right Pane: Simple Clean Tables -->
+        <section class="right-pane">
+          <div class="pane-head right-head">
+            <div class="mode-switch" role="tablist">
+              <button type="button" class="mode-btn active" data-mode="invoice" id="mode-invoice">
+                1. Bảng Hóa Đơn
+              </button>
+              <button type="button" class="mode-btn" data-mode="medcomm" id="mode-medcomm">
+                2. Chuẩn Hóa &amp; Xuất Medcomm
+              </button>
+            </div>
+
+            <div class="right-tools">
+              <div id="medcomm-batch-controls" class="medcomm-controls hidden">
+                <button type="button" id="btn-export-excel" class="btn btn-success">
+                  Xuất Excel Medcomm
+                </button>
+              </div>
+
+              <button type="button" id="btn-add-row" class="btn btn-secondary btn-sm">+ Thêm dòng</button>
+            </div>
+          </div>
+
+          <!-- Optional filter bar only in Medcomm step -->
+          <div id="medcomm-filter-bar" class="sub-filter-bar hidden">
+            <div class="filter-pills">
+              <button type="button" class="filter-btn active" data-color="all">Tất cả (<span id="cnt-all">0</span>)</button>
+              <button type="button" class="filter-btn pill-green" data-color="green">Đạt chuẩn (<span id="cnt-green">0</span>)</button>
+              <button type="button" class="filter-btn pill-yellow" data-color="yellow">Cần kiểm tra (<span id="cnt-yellow">0</span>)</button>
+              <button type="button" class="filter-btn pill-red" data-color="red">Còn thiếu (<span id="cnt-red">0</span>)</button>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chk-save-cache" checked />
+              <span>Ghi nhớ cho lần nhập sau</span>
+            </label>
+          </div>
+
+          <div class="table-scroll">
+            <table class="data-grid" id="review-table">
+              <thead id="review-thead"></thead>
+              <tbody id="review-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 2: HISTORY -->
+    <section id="tab-history" class="tab-panel">
+      <div class="page-container">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Lịch Sử Hóa Đơn</h2>
+              <p class="muted">Xem lại hóa đơn đã lưu kèm Số lô, Hạn dùng và mở lại để xuất Excel.</p>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" id="btn-refresh-history" class="btn btn-secondary">Tải lại</button>
+              <button type="button" id="btn-clear-history" class="btn btn-danger-ghost" style="border:1px solid #fecaca;">Xóa tất cả</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="list-table">
+              <thead>
+                <tr>
+                  <th>Ngày lưu</th>
+                  <th>Nhà cung cấp</th>
+                  <th>Số hóa đơn</th>
+                  <th class="num-col">Số mặt hàng</th>
+                  <th class="num-col">Tổng tiền</th>
+                  <th>Trạng thái</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SETTINGS -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="page-container settings-layout">
+        <div class="card">
+          <h2>Cài Đặt Tính Giá &amp; Mặc Định</h2>
+          <form id="form-settings" class="form-stack">
+            <label>
+              <span>% Lãi mặc định khi gợi ý giá bán</span>
+              <input type="number" id="set-profit" min="0" max="500" step="0.5" required />
+            </label>
+            <label>
+              <span>Bước làm tròn giá bán (VNĐ)</span>
+              <input type="number" id="set-rounding" min="1" max="100000" step="100" required />
+            </label>
+            <label>
+              <span>Liều dùng mặc định</span>
+              <input type="text" id="set-dosage" required />
+            </label>
+            <div>
+              <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Danh Mục Thuốc Cục Quản Lý Dược / Medcomm</h2>
+          <p class="muted">
+            Nạp file Excel/CSV danh mục thuốc để tự động điền Số đăng ký, Hoạt chất, Hãng &amp; Nước sản xuất thật.
+            <strong id="dav-count-label"></strong>
+          </p>
+          <form id="form-import-dav" class="form-stack">
+            <input type="file" id="dav-file-input" accept=".xlsx,.csv" required />
+            <label class="checkbox-inline" style="flex-direction:row;font-weight:500;">
+              <input type="checkbox" id="chk-replace-dav-import" checked />
+              <span>Xóa danh mục cũ trước khi nạp file mới</span>
+            </label>
+            <div>
+              <button type="submit" class="btn btn-primary">Nạp danh mục thuốc</button>
+            </div>
+          </form>
+          <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+          <div class="form-stack">
+            <label>
+              <span>Đồng bộ trực tiếp từ dichvucong.dav.gov.vn (Không cần API key)</span>
+              <input
+                type="text"
+                id="dav-sync-queries"
+                placeholder="VD: Mekophar, Domesco, Amoxicillin (để trống = thay mới 12 hãng)"
+              />
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="btn-sync-dav" class="btn btn-primary">Tải &amp; Nạp từ Bộ Y tế</button>
+              <button type="button" id="btn-export-dav" class="btn btn-secondary">Tải file Excel (.xlsx)</button>
+              <button type="button" id="btn-clear-dav" class="btn btn-danger-ghost" style="border:1px solid #fecaca;">Xóa danh mục</button>
+            </div>
+          </div>
+          <div id="dav-import-status" class="status-text"></div>
+        </div>
+
+        <!-- Collapsed Optional Advanced AI Keys -->
+        <details class="card full-span advanced-box">
+          <summary>
+            <span>Tùy chọn nâng cao: Cấu hình API Key AI (Không bắt buộc)</span>
+            <span class="muted" id="keys-summary-label"></span>
+          </summary>
+          <div class="advanced-body">
+            <p class="muted">
+              Hệ thống đã đọc hóa đơn trực tiếp không cần API key. Chỉ thêm key miễn phí (Gemini / Groq / OpenRouter) nếu bạn muốn AI tự giải mã tên viết tắt mờ hoặc phức tạp.
+            </p>
+            <form id="form-add-key" class="inline-form">
+              <select id="key-provider" required>
+                <option value="gemini">Google Gemini</option>
+                <option value="groq">Groq Vision</option>
+                <option value="openrouter">OpenRouter Free</option>
+              </select>
+              <input type="text" id="key-label" placeholder="Tên gợi nhớ" required />
+              <input type="password" id="key-secret" placeholder="Dán API Key..." required />
+              <button type="submit" class="btn btn-primary">Thêm Key</button>
+            </form>
+            <div class="table-scroll">
+              <table class="list-table">
+                <thead>
+                  <tr>
+                    <th>Loại</th>
+                    <th>Tên</th>
+                    <th>Key</th>
+                    <th>Trạng thái</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="keys-tbody"></tbody>
+              </table>
+            </div>
+            <div class="model-row">
+              <label>Gemini Model <input type="text" id="set-gemini-model" /></label>
+              <label>Groq Model <input type="text" id="set-groq-model" /></label>
+              <label>OpenRouter Model <input type="text" id="set-openrouter-model" /></label>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <!-- DAV / SDK Search Modal -->
+  <div id="dav-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Chọn Thuốc Từ Danh Mục Cục Quản Lý Dược</h3>
+        <button type="button" id="btn-close-dav-modal" class="btn btn-secondary btn-sm">Đóng</button>
+      </div>
+      <div class="modal-search">
+        <input type="text" id="dav-search-name" placeholder="Nhập tên thuốc hoặc hoạt chất..." />
+        <input type="text" id="dav-search-sdk" placeholder="Số đăng ký..." />
+        <button type="button" id="btn-run-dav-search" class="btn btn-primary">Tìm</button>
+      </div>
+      <div class="table-scroll modal-table-wrap">
+        <table class="list-table">
+          <thead>
+            <tr>
+              <th>Số ĐK</th>
+              <th>Mã DQG</th>
+              <th>Tên thuốc</th>
+              <th>Hoạt chất</th>
+              <th>Hàm lượng</th>
+              <th>Hãng / Nước SX</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="dav-search-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 23-Column Detail Modal -->
+  <div id="detail-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>Thông Tin Đầy Đủ Theo Mẫu Medcomm (23 Cột)</h3>
+        <button type="button" id="btn-close-detail-modal" class="btn btn-secondary btn-sm">Đóng</button>
+      </div>
+      <div id="detail-modal-errors" class="error-banner hidden"></div>
+      <form id="form-detail-item" class="detail-grid"></form>
+      <div class="modal-foot">
+        <button type="button" id="btn-save-detail" class="btn btn-primary">Lưu thông tin</button>
+      </div>
+    </div>
+  </div>
+
+  <datalist id="medcomm-units-datalist"></datalist>
+  <script src="/static/app.js"></script>
+</body>
+</html>

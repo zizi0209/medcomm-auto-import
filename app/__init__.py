@@ -1,0 +1,1 @@
+"""MedcommAutoImport application package."""
