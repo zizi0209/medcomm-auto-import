@@ -120,8 +120,17 @@ MedcommAutoImport/
 
 ---
 
-## Tác giả (Author)
+## Author
 
-- **Maintainer:** Zyth ([@zizi0209](https://github.com/zizi0209))
-- **Góp ý & Báo lỗi:** Mở issue tại mục [Issues](https://github.com/zizi0209/medcomm-auto-import/issues) trên GitHub.
-- **Giấy phép:** Phát hành phục vụ tự động hóa nghiệp vụ quầy thuốc nội bộ (MIT License).
+**Zyth** — Creator & Maintainer
+
+[![GitHub](https://img.shields.io/badge/GitHub-%40zizi0209-181717?style=flat-square&logo=github)](https://github.com/zizi0209)
+[![Releases](https://img.shields.io/badge/Releases-Download%20.zip-0078D4?style=flat-square)](https://github.com/zizi0209/medcomm-auto-import/releases)
+[![Feedback](https://img.shields.io/badge/Feedback-Open%20Issue-16A34A?style=flat-square&logo=github)](https://github.com/zizi0209/medcomm-auto-import/issues)
+[![License](https://img.shields.io/badge/License-MIT-EAB308?style=flat-square)](LICENSE)
+
+Nếu bạn thấy `medcomm-auto-import` hữu ích cho việc nhập hàng tại nhà thuốc, hãy bấm Star repository hoặc mở issue để báo lỗi và đề xuất tính năng mới.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
