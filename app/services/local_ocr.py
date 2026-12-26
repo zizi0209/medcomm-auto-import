@@ -29,6 +29,7 @@ class OcrWord:
 
 
 _WINRT_OCR_SCRIPT = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ImagePath = $env:OCR_IMAGE_PATH
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
@@ -50,6 +51,16 @@ $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.S
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 if ($null -eq $engine) {
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new("en-US"))
+}
+if ($null -eq $engine) {
+    $avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    if ($avail.Count -gt 0) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0])
+    }
+}
+if ($null -eq $engine) {
+    [Console]::Error.WriteLine("Windows OCR language pack is not installed on this PC.")
+    exit 2
 }
 $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
 $words = @()
@@ -75,14 +86,19 @@ def run_windows_ocr(image_path: Path) -> list[OcrWord]:
 
     env = dict(os.environ)
     env["OCR_IMAGE_PATH"] = str(image_path.resolve())
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", _WINRT_OCR_SCRIPT],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", _WINRT_OCR_SCRIPT],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Windows OCR timed out after {exc.timeout}s on '{image_path.name}'.") from exc
+
     if proc.returncode != 0:
         raise RuntimeError(f"Windows OCR failed (exit {proc.returncode}): {proc.stderr.strip()}")
 
@@ -90,7 +106,10 @@ def run_windows_ocr(image_path: Path) -> list[OcrWord]:
     if not raw_out:
         return []
 
-    parsed = json.loads(raw_out)
+    try:
+        parsed = json.loads(raw_out)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Windows OCR returned invalid JSON output: {raw_out[:200]}") from exc
     if isinstance(parsed, dict):
         parsed = [parsed]
     return [
@@ -123,7 +142,7 @@ def _ocr_from_gray(gray_img: np.ndarray) -> list[OcrWord]:
     tmp_path = Path(tmp.name)
     tmp.close()
     try:
-        cv2.imwrite(str(tmp_path), gray_img)
+        Image.fromarray(gray_img).save(tmp_path, format="PNG")
         return run_windows_ocr(tmp_path)
     finally:
         if tmp_path.exists():

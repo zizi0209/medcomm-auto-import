@@ -51,12 +51,13 @@ function escapeHtml(text) {
 async function apiFetch(url, options = {}) {
   const response = await fetch(url, options);
   if (!response.ok) {
-    let detail = `HTTP ${response.status}`;
+    const rawText = await response.text();
+    let detail = rawText || `HTTP ${response.status}`;
     try {
-      const errJson = await response.json();
+      const errJson = JSON.parse(rawText);
       detail = errJson.detail || JSON.stringify(errJson);
     } catch {
-      detail = await response.text();
+      // Response body is plain text or HTML; keep rawText as detail.
     }
     throw new Error(detail);
   }

@@ -35,7 +35,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [3/3] Dang tao shortcut tren Desktop...
-powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $root = (Get-Location).Path; $vbs = 'M' + [char]0x1EDF + ' Tool Nh' + [char]0x1EAD + 'p Thu' + [char]0x1ED1 + 'c.vbs'; $sc = $ws.CreateShortcut((Join-Path $desktop 'Mo Tool Nhap Thuoc.lnk')); $sc.TargetPath = (Join-Path $root $vbs); $sc.WorkingDirectory = $root; $sc.IconLocation = 'shell32.dll,21'; $sc.Save()"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $root = (Get-Location).Path; $sc = $ws.CreateShortcut((Join-Path $desktop 'Mo Tool Nhap Thuoc.lnk')); $sc.TargetPath = (Join-Path $root 'app\launch_hidden.vbs'); $sc.WorkingDirectory = $root; $sc.IconLocation = 'shell32.dll,21'; $sc.Save()"
 if %errorlevel% neq 0 (
     echo [LOI] Khong tao duoc shortcut tren Desktop.
     pause
