@@ -778,3 +778,15 @@ def test_truncated_image_returns_400_and_tall_invoice_scans_cleanly(tmp_path: Pa
     scanned_items = tall_res.json()["invoices"][0]["items"]
     assert len(scanned_items) >= 20
     assert scanned_items[0]["medcomm"]["gia_dang_ky"] == 50000.0
+
+    # 3. Skew detection handles tilted horizontal table lines cleanly across OpenCV HoughLinesP shapes
+    import numpy as np
+    from app.services.local_ocr import _detect_table_skew_angle
+
+    tilted = Image.new("RGB", (1000, 500), "white")
+    tdraw = ImageDraw.Draw(tilted)
+    tdraw.line((60, 140, 940, 158), fill="black", width=4)
+    tdraw.line((60, 280, 940, 298), fill="black", width=4)
+    gray_tilted = np.array(tilted.convert("L"))
+    angle = _detect_table_skew_angle(gray_tilted)
+    assert 0.8 <= angle <= 2.5

@@ -149,13 +149,14 @@ def _detect_table_skew_angle(gray_img: np.ndarray) -> float:
         minLineLength=max(120, w // 5),
         maxLineGap=20,
     )
-    if lines is None:
+    if lines is None or getattr(lines, "size", 0) == 0:
         return 0.0
     angles: list[float] = []
-    for line in lines:
-        x1, y1, x2, y2 = line[0]
-        if abs(x2 - x1) > 80:
-            ang = float(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+    for raw_x1, raw_y1, raw_x2, raw_y2 in np.asarray(lines).reshape(-1, 4):
+        dx = int(raw_x2) - int(raw_x1)
+        dy = int(raw_y2) - int(raw_y1)
+        if abs(dx) > 80:
+            ang = float(np.degrees(np.arctan2(dy, dx)))
             if -8.0 <= ang <= 8.0:
                 angles.append(ang)
     if not angles:
