@@ -2,6 +2,7 @@
 
 const state = {
   categories: ["Dược phẩm", "Vật tư y tế", "Sản phẩm khác"],
+  productGroups: ["Nhóm sản phẩm mặc định", "Kiểm soát đặc biệt"],
   units: [],
   queuedFiles: [],
   invoices: [],
@@ -68,6 +69,7 @@ async function loadMetaAndStats() {
   const res = await apiFetch("/api/meta");
   const data = await res.json();
   state.categories = data.categories || state.categories;
+  state.productGroups = data.product_groups || state.productGroups;
   state.units = data.units || [];
   const davCount = data.stats.dav_catalog_count || 0;
   $("dav-count-label").textContent = davCount > 0 ? `(Hiện có ${davCount.toLocaleString("vi-VN")} thuốc trong máy)` : "";
@@ -344,7 +346,7 @@ async function saveItemRowFromDom(itemId, tr, recalculatePrice) {
       ten_san_pham: strVal("ten_san_pham", item.medcomm.ten_san_pham),
       ten_viet_tat: strVal("ten_viet_tat", item.medcomm.ten_viet_tat),
       so_dang_ky: strVal("so_dang_ky", item.medcomm.so_dang_ky),
-      ten_nhom_san_pham: strVal("ten_nhom_san_pham", item.medcomm.ten_nhom_san_pham),
+      ten_nhom_san_pham: strVal("ten_nhom_san_pham", item.medcomm.ten_nhom_san_pham) || "Nhóm sản phẩm mặc định",
       don_vi_tinh_nho_nhat: strVal("don_vi_tinh_nho_nhat", item.medcomm.don_vi_tinh_nho_nhat),
       gia_dang_ky: optNumVal("gia_dang_ky", item.medcomm.gia_dang_ky),
       gia_ban: optNumVal("gia_ban", item.medcomm.gia_ban),
@@ -480,6 +482,13 @@ function renderReviewGrid() {
           `<option value="${escapeHtml(c)}" ${m.loai_hang === c ? "selected" : ""}>${escapeHtml(c)}</option>`
       )
       .join("");
+    const currentGroup = (m.ten_nhom_san_pham || "").trim() || "Nhóm sản phẩm mặc định";
+    const groupOptions = state.productGroups
+      .map(
+        (g) =>
+          `<option value="${escapeHtml(g)}" ${currentGroup === g ? "selected" : ""}>${escapeHtml(g)}</option>`
+      )
+      .join("");
 
     const hasDqg = Boolean((m.ma_duoc_quoc_gia || "").trim());
     const isDrugNoDqg = m.loai_hang === "Dược phẩm" && !hasDqg;
@@ -494,7 +503,7 @@ function renderReviewGrid() {
       <td><input type="number" step="any" class="cell-input num-sm" data-field="units_per_invoice_unit" value="${item.units_per_invoice_unit}" title="Giá vốn: ${formatMoney(item.cost_per_smallest_unit)} đ" /></td>
       <td><select class="cell-select" style="min-width:135px;" data-field="loai_hang">${catOptions}</select></td>
       <td><input class="cell-input md" data-field="ma_duoc_quoc_gia" value="${escapeHtml(m.ma_duoc_quoc_gia)}" placeholder="DQG..." /></td>
-      <td><input class="cell-input md" data-field="ma_san_pham" value="${escapeHtml(m.ma_san_pham)}" /></td>
+      <td><input class="cell-input md ${reqCls(true, m.ma_san_pham)}" data-field="ma_san_pham" value="${escapeHtml(m.ma_san_pham)}" placeholder="Mã SP" /></td>
       <td><input class="cell-input md" data-field="ma_barcode" value="${escapeHtml(m.ma_barcode)}" /></td>
       <td><input class="cell-input name-col ${reqCls(isDrugNoDqg || isSupply, m.ten_san_pham)}" data-field="ten_san_pham" value="${escapeHtml(m.ten_san_pham)}" /></td>
       <td><input class="cell-input md" data-field="ten_viet_tat" value="${escapeHtml(m.ten_viet_tat)}" /></td>
@@ -504,7 +513,7 @@ function renderReviewGrid() {
           ${sdkEmpty ? `<button type="button" class="btn btn-secondary btn-sm sdk-pick-btn btn-pick-sdk" title="Tra cứu SĐK từ Bộ Y tế">Tìm</button>` : ""}
         </div>
       </td>
-      <td><input class="cell-input md" data-field="ten_nhom_san_pham" value="${escapeHtml(m.ten_nhom_san_pham)}" /></td>
+      <td><select class="cell-select" style="min-width:190px;" data-field="ten_nhom_san_pham">${groupOptions}</select></td>
       <td><input class="cell-input ${reqCls(isDrugNoDqg || isSupply, m.don_vi_tinh_nho_nhat)}" style="width:96px;" list="medcomm-units-datalist" data-field="don_vi_tinh_nho_nhat" value="${escapeHtml(m.don_vi_tinh_nho_nhat)}" /></td>
       <td><input type="number" step="any" class="cell-input num" data-field="gia_dang_ky" value="${m.gia_dang_ky ?? ""}" /></td>
       <td><input type="number" step="500" class="cell-input num ${priceMissing}" data-field="gia_ban" value="${m.gia_ban ?? ""}" /></td>
@@ -674,6 +683,13 @@ function openDetailModal(item) {
       if (key === "loai_hang") {
         const opts = state.categories
           .map((c) => `<option value="${escapeHtml(c)}" ${value === c ? "selected" : ""}>${escapeHtml(c)}</option>`)
+          .join("");
+        return `<label>${escapeHtml(label)}<select data-mfield="${key}">${opts}</select></label>`;
+      }
+      if (key === "ten_nhom_san_pham") {
+        const selectedGroup = (value || "").trim() || "Nhóm sản phẩm mặc định";
+        const opts = state.productGroups
+          .map((g) => `<option value="${escapeHtml(g)}" ${selectedGroup === g ? "selected" : ""}>${escapeHtml(g)}</option>`)
           .join("");
         return `<label>${escapeHtml(label)}<select data-mfield="${key}">${opts}</select></label>`;
       }

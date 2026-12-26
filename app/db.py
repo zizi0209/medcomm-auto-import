@@ -19,6 +19,12 @@ from app.models import (
     RowColor,
     SettingsData,
 )
+from app.services.medcomm_rules import (
+    DEFAULT_PRODUCT_GROUP,
+    canonicalize_product_group,
+    generate_unique_product_code,
+    validate_medcomm_row,
+)
 from app.services.dav_matching import (
     extract_meaningful_tokens,
     pick_best_dav_candidate,
@@ -198,7 +204,59 @@ def init_database(conn: sqlite3.Connection) -> None:
         PRAGMA optimize;
         """
     )
+    _backfill_medcomm_defaults(conn)
     conn.commit()
+
+
+def _backfill_medcomm_defaults(conn: sqlite3.Connection) -> None:
+    """Ensure legacy DB rows have unique ma_san_pham, default product group, and gia_dang_ky >= 0."""
+    item_rows = conn.execute("SELECT id, medcomm_json FROM invoice_items").fetchall()
+    used_codes: set[str] = set()
+    for row in item_rows:
+        medcomm = MedcommExportRow.model_validate_json(row["medcomm_json"])
+        code = medcomm.ma_san_pham.strip().upper()
+        if code:
+            used_codes.add(code)
+
+    for row in item_rows:
+        medcomm = MedcommExportRow.model_validate_json(row["medcomm_json"])
+        changed = False
+        if not medcomm.ma_san_pham.strip():
+            medcomm.ma_san_pham = generate_unique_product_code(used_codes)
+            changed = True
+        norm_group = canonicalize_product_group(medcomm.ten_nhom_san_pham)
+        if medcomm.ten_nhom_san_pham != norm_group:
+            medcomm.ten_nhom_san_pham = norm_group
+            changed = True
+        if medcomm.gia_dang_ky is None:
+            medcomm.gia_dang_ky = 0.0
+            changed = True
+        if changed:
+            errors = validate_medcomm_row(medcomm)
+            conn.execute(
+                "UPDATE invoice_items SET medcomm_json = ?, validation_errors_json = ? WHERE id = ?",
+                (medcomm.model_dump_json(), json.dumps(errors, ensure_ascii=False), int(row["id"])),
+            )
+
+    cached_rows = conn.execute("SELECT id, medcomm_json FROM approved_products").fetchall()
+    for row in cached_rows:
+        medcomm = MedcommExportRow.model_validate_json(row["medcomm_json"])
+        changed = False
+        if not medcomm.ma_san_pham.strip():
+            medcomm.ma_san_pham = generate_unique_product_code(used_codes)
+            changed = True
+        norm_group = canonicalize_product_group(medcomm.ten_nhom_san_pham)
+        if medcomm.ten_nhom_san_pham != norm_group:
+            medcomm.ten_nhom_san_pham = norm_group
+            changed = True
+        if medcomm.gia_dang_ky is None:
+            medcomm.gia_dang_ky = 0.0
+            changed = True
+        if changed:
+            conn.execute(
+                "UPDATE approved_products SET medcomm_json = ? WHERE id = ?",
+                (medcomm.model_dump_json(), int(row["id"])),
+            )
 
 
 def get_settings(conn: sqlite3.Connection) -> SettingsData:
@@ -1054,17 +1112,25 @@ def insert_blank_invoice_item(
         (invoice_id,),
     ).fetchone()
     next_line = int(max_line_row["max_line"]) + 1 if max_line_row is not None else 1
+    existing_rows = conn.execute(
+        "SELECT medcomm_json FROM invoice_items WHERE invoice_id = ?",
+        (invoice_id,),
+    ).fetchall()
+    used_codes = {
+        str(json.loads(r["medcomm_json"]).get("ma_san_pham", "")).strip()
+        for r in existing_rows
+    }
     blank_medcomm = MedcommExportRow(
         loai_hang="Dược phẩm",
         ma_duoc_quoc_gia="",
-        ma_san_pham="",
+        ma_san_pham=generate_unique_product_code(used_codes),
         ma_barcode="",
         ten_san_pham="",
         ten_viet_tat="",
         so_dang_ky="",
-        ten_nhom_san_pham="",
+        ten_nhom_san_pham=DEFAULT_PRODUCT_GROUP,
         don_vi_tinh_nho_nhat="Viên",
-        gia_dang_ky=None,
+        gia_dang_ky=0.0,
         gia_ban=None,
         don_vi_chuyen_doi="",
         so_luong_chuyen_doi_tuong_duong="",

@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+import uuid
 from app.models import MedcommExportRow
 
 
@@ -9,6 +10,12 @@ ALLOWED_CATEGORIES: tuple[str, ...] = (
     "Dược phẩm",
     "Vật tư y tế",
     "Sản phẩm khác",
+)
+
+DEFAULT_PRODUCT_GROUP: str = "Nhóm sản phẩm mặc định"
+ALLOWED_PRODUCT_GROUPS: tuple[str, ...] = (
+    "Nhóm sản phẩm mặc định",
+    "Kiểm soát đặc biệt",
 )
 
 # Exact 46 units from MauNhapDanhMucSanPham.xlsx ('Sheet ghi chú'!G6:G51), normalized to NFC.
@@ -179,12 +186,47 @@ def canonicalize_category(raw_category: str) -> str:
     return raw_category.strip()
 
 
+def canonicalize_product_group(raw_group: str) -> str:
+    """Normalize product group to Medcomm's two valid options, defaulting to 'Nhóm sản phẩm mặc định'."""
+    trimmed = unicodedata.normalize("NFC", raw_group).strip()
+    if not trimmed:
+        return DEFAULT_PRODUCT_GROUP
+    key = normalize_fuzzy_key(trimmed)
+    if key in ("nhom san pham mac dinh", "mac dinh", "default"):
+        return "Nhóm sản phẩm mặc định"
+    if key in ("kiem soat dac biet", "dac biet", "ksdb"):
+        return "Kiểm soát đặc biệt"
+    return trimmed
+
+
+def generate_unique_product_code(used_codes: set[str]) -> str:
+    """Generate a unique non-empty Medcomm product code (e.g. SP3A9F1C2B) avoiding used_codes."""
+    normalized_used = {code.strip().upper() for code in used_codes if code.strip()}
+    while True:
+        candidate = f"SP{uuid.uuid4().hex[:8].upper()}"
+        if candidate not in normalized_used:
+            used_codes.add(candidate)
+            return candidate
+
+
 def validate_medcomm_row(row: MedcommExportRow) -> list[str]:
     """Validate a MedcommExportRow against Medcomm import rules in SPEC.md."""
     errors: list[str] = []
     category = row.loai_hang.strip()
     if category not in ALLOWED_CATEGORIES:
         errors.append("Loại hàng(*) phải là Dược phẩm, Vật tư y tế hoặc Sản phẩm khác.")
+
+    if not row.ma_san_pham.strip():
+        errors.append("Thiếu Mã sản phẩm.")
+
+    product_group = canonicalize_product_group(row.ten_nhom_san_pham)
+    if product_group not in ALLOWED_PRODUCT_GROUPS:
+        errors.append(
+            "Tên nhóm sản phẩm phải là 'Nhóm sản phẩm mặc định' hoặc 'Kiểm soát đặc biệt'."
+        )
+
+    if row.gia_dang_ky is not None and row.gia_dang_ky < 0:
+        errors.append("Giá đăng ký không hợp lệ (>= 0).")
 
     has_dqg = bool(row.ma_duoc_quoc_gia.strip())
     if row.gia_ban is None or row.gia_ban <= 0:

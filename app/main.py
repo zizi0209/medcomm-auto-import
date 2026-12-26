@@ -51,6 +51,7 @@ from app.services.image_processing import (
 from app.services.local_ocr import extract_invoice_with_local_ocr
 from app.services.medcomm_rules import (
     ALLOWED_CATEGORIES,
+    ALLOWED_PRODUCT_GROUPS,
     ALLOWED_UNITS,
     MEDCOMM_HEADERS,
     normalize_fuzzy_key,
@@ -154,6 +155,7 @@ def create_app(base_dir: Path) -> FastAPI:
         approved_cnt, dav_cnt, inv_cnt, item_cnt = db.get_catalog_stats(conn)
         return {
             "categories": list(ALLOWED_CATEGORIES),
+            "product_groups": list(ALLOWED_PRODUCT_GROUPS),
             "units": list(ALLOWED_UNITS),
             "headers": list(MEDCOMM_HEADERS),
             "stats": CatalogStatsResponse(

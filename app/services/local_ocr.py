@@ -370,7 +370,7 @@ def _detect_bilingual_header_columns(
             "11": "tien",
         }
         data_start_idx = end_idx
-        for probe_idx in range(start_idx, min(start_idx + 5, len(rows))):
+        for probe_idx in range(start_idx, min(start_idx + 6, len(rows))):
             probe_text = normalize_fuzzy_key(" ".join(w.text for w in rows[probe_idx]))
             if "8 6" in probe_text or "8 10" in probe_text or ("1" in probe_text and "2" in probe_text and "3" in probe_text and "6" in probe_text):
                 data_start_idx = probe_idx + 1
@@ -378,15 +378,26 @@ def _detect_bilingual_header_columns(
                     pt = pw.text.strip().split("=")[0].strip()
                     if pt in col_num_map and col_num_map[pt] not in anchors:
                         anchors[col_num_map[pt]] = pw.x + pw.w / 2.0
-                if data_start_idx < len(rows):
+                while data_start_idx < len(rows):
                     next_tokens = [w.text.strip() for w in rows[data_start_idx]]
-                    if next_tokens and all(tok in col_num_map for tok in next_tokens):
+                    next_norm = normalize_fuzzy_key(" ".join(next_tokens))
+                    if next_tokens and (
+                        all(tok in col_num_map for tok in next_tokens)
+                        or _is_header_or_column_index_row(rows[data_start_idx], next_norm)
+                    ):
                         for pw in rows[data_start_idx]:
                             pt = pw.text.strip()
-                            if col_num_map[pt] not in anchors:
+                            if pt in col_num_map and col_num_map[pt] not in anchors:
                                 anchors[col_num_map[pt]] = pw.x + pw.w / 2.0
                         data_start_idx += 1
+                    else:
+                        break
                 break
+        while data_start_idx < len(rows) and _is_header_or_column_index_row(
+            rows[data_start_idx],
+            normalize_fuzzy_key(" ".join(w.text for w in rows[data_start_idx])),
+        ):
+            data_start_idx += 1
 
         # If tien_thue exists and image has text further right that wasn't labeled 'tien', add rightmost anchor.
         if "tien_thue" in anchors and "tien" not in anchors:
@@ -408,6 +419,41 @@ def _detect_bilingual_header_columns(
             return data_start_idx, bounds
 
     return -1, {}
+
+
+def _is_header_or_column_index_row(row: list[OcrWord], text_norm: str) -> bool:
+    """Detect bilingual header sub-rows like '(Description)' and column-number/formula rows like '1 2 3 4' or '8=6x7'."""
+    if not text_norm:
+        return False
+    raw_joined = " ".join(w.text.strip() for w in row).lower()
+    if "(description)" in raw_joined or "(no.)" in raw_joined or "(unit)" in raw_joined or "(quantity)" in raw_joined:
+        return True
+    if text_norm in ("description", "no", "ten hang hoa dich vu", "ten hang hoa"):
+        return True
+
+    header_tokens = ("description", "unit", "quantity", "price", "amount", "vat", "total", "don gia", "so luong", "thanh tien")
+    if sum(1 for tok in header_tokens if tok in text_norm) >= 2:
+        return True
+
+    if re.search(r"\b(?:8\s*=?\s*6\s*[x*]?\s*7|10\s*=?\s*8\s*[x*]?\s*9|11\s*=?\s*8\s*\+\s*10)\b", raw_joined):
+        return True
+
+    tokens = [w.text.strip() for w in row if w.text.strip()]
+    if len(tokens) >= 2:
+        col_nums: list[int] = []
+        non_col_tokens = 0
+        for tok in tokens:
+            if tok in ("=", "+", "x", "*"):
+                continue
+            if tok.isdigit() and 1 <= int(tok) <= 12:
+                col_nums.append(int(tok))
+            else:
+                non_col_tokens += 1
+        if non_col_tokens == 0 and len(col_nums) >= 2:
+            # Sequential column index row (e.g. '1 2 3 4' or '5 6 7 9 11').
+            if col_nums == sorted(col_nums) and len(set(col_nums)) == len(col_nums):
+                return True
+    return False
 
 
 def _is_summary_row(text_norm: str) -> bool:
@@ -599,34 +645,10 @@ def _extract_rows_with_bounds(
 ) -> tuple[list[VisionExtractedItem], float]:
     items: list[VisionExtractedItem] = []
     pending_name_prefix = ""
+    pending_orphan_buckets: dict[str, str] | None = None
     invoice_total = 0.0
 
-    for row in data_rows:
-        line_text = " ".join(w.text for w in row).strip()
-        line_norm = normalize_fuzzy_key(line_text)
-        if _is_summary_row(line_norm):
-            collapsed_line = re.sub(r"(?<=\d)(?:[.,-]\s*|\s+)(\d{3})\b", r".\1", line_text)
-            nums = re.findall(r"[\d.,]{4,}", collapsed_line)
-            if nums:
-                tot = _parse_money_token(nums[-1])
-                if tot is not None:
-                    invoice_total = tot
-            continue
-
-        buckets = _bucket_row_words(row, bounds)
-        ten_part = buckets.get("ten", "").strip()
-        has_nums = _has_numeric_data(buckets)
-
-        if not has_nums:
-            if ten_part and not re.search(r"(cong|tong|ky ten|giam doc)", line_norm):
-                pending_name_prefix = f"{pending_name_prefix} {ten_part}".strip()
-            continue
-
-        full_name = f"{pending_name_prefix} {ten_part}".strip()
-        pending_name_prefix = ""
-        if not full_name:
-            continue
-
+    def _emit_row(full_name: str, buckets: dict[str, str]) -> None:
         sl_val = _parse_money_token(buckets.get("sl", "")) or 0.0
         gia_val = _parse_money_token(buckets.get("gia", "")) or 0.0
         truoc_thue_val = _parse_money_token(buckets.get("truoc_thue", "")) or 0.0
@@ -657,6 +679,45 @@ def _extract_rows_with_bounds(
                 thanh_tien=tien_val,
             )
         )
+
+    for row in data_rows:
+        line_text = " ".join(w.text for w in row).strip()
+        line_norm = normalize_fuzzy_key(line_text)
+        if _is_header_or_column_index_row(row, line_norm):
+            continue
+        if _is_summary_row(line_norm):
+            collapsed_line = re.sub(r"(?<=\d)(?:[.,-]\s*|\s+)(\d{3})\b", r".\1", line_text)
+            nums = re.findall(r"[\d.,]{4,}", collapsed_line)
+            if nums:
+                tot = _parse_money_token(nums[-1])
+                if tot is not None:
+                    invoice_total = tot
+            continue
+
+        buckets = _bucket_row_words(row, bounds)
+        ten_part = buckets.get("ten", "").strip()
+        if re.fullmatch(r"(?:1\s+)?2(?:\s+3)?(?:\s+4)?", ten_part):
+            ten_part = ""
+        has_nums = _has_numeric_data(buckets)
+
+        if not has_nums:
+            if ten_part and not re.search(r"(cong|tong|ky ten|giam doc)", line_norm):
+                if pending_orphan_buckets is not None:
+                    _emit_row(ten_part, pending_orphan_buckets)
+                    pending_orphan_buckets = None
+                else:
+                    pending_name_prefix = f"{pending_name_prefix} {ten_part}".strip()
+            continue
+
+        full_name = f"{pending_name_prefix} {ten_part}".strip()
+        pending_name_prefix = ""
+        if not full_name:
+            # Tilted invoices often put the numeric cells slightly higher than the product name row below.
+            pending_orphan_buckets = buckets
+            continue
+
+        pending_orphan_buckets = None
+        _emit_row(full_name, buckets)
 
     return items, invoice_total
 
@@ -765,6 +826,8 @@ def extract_invoice_with_local_ocr(image_path: Path) -> tuple[VisionInvoiceExtra
         for row in rows:
             line_text = " ".join(w.text for w in row).strip()
             line_norm = normalize_fuzzy_key(line_text)
+            if _is_header_or_column_index_row(row, line_norm):
+                continue
             if _is_summary_row(line_norm):
                 collapsed_line = re.sub(r"(?<=\d)(?:[.,-]\s*|\s+)(\d{3})\b", r".\1", line_text)
                 nums = re.findall(r"[\d.,]{4,}", collapsed_line)

@@ -22,8 +22,11 @@ from app.services.invoice_inference import (
     infer_smallest_unit_from_dosage_form,
 )
 from app.services.medcomm_rules import (
+    DEFAULT_PRODUCT_GROUP,
     canonicalize_category,
+    canonicalize_product_group,
     canonicalize_unit,
+    generate_unique_product_code,
     normalize_fuzzy_key,
     validate_medcomm_row,
 )
@@ -94,9 +97,9 @@ def _build_tier3_medcomm(
         ten_san_pham=raw_item.ten_san_pham_chuan.strip() or raw_item.ten_hang_hoa_don.strip(),
         ten_viet_tat=raw_item.ten_viet_tat.strip() or inferred.ten_viet_tat,
         so_dang_ky=raw_item.so_dang_ky_goi_y.strip(),
-        ten_nhom_san_pham="",
+        ten_nhom_san_pham=DEFAULT_PRODUCT_GROUP,
         don_vi_tinh_nho_nhat=smallest_unit,
-        gia_dang_ky=None,
+        gia_dang_ky=0.0,
         gia_ban=None,
         don_vi_chuyen_doi=conversion_unit,
         so_luong_chuyen_doi_tuong_duong=conversion_qty,
@@ -172,6 +175,7 @@ def enrich_extracted_invoice(
     """Enrich AI-extracted invoice items via Tier-1 cache, Tier-2 DAV, and Tier-3 AI."""
     enriched_items: list[InvoiceItemRecord] = []
     computed_total = 0.0
+    used_product_codes: set[str] = set()
 
     for idx, raw_item in enumerate(extraction.items, start=1):
         invoice_name = raw_item.ten_hang_hoa_don.strip()
@@ -245,6 +249,14 @@ def enrich_extracted_invoice(
                 profit_percent=settings.default_profit_percent,
                 rounding_step=settings.price_rounding_step,
             )
+        if medcomm.gia_dang_ky is None:
+            medcomm.gia_dang_ky = 0.0
+        medcomm.ten_nhom_san_pham = canonicalize_product_group(medcomm.ten_nhom_san_pham)
+        code_upper = medcomm.ma_san_pham.strip().upper()
+        if not code_upper or code_upper in used_product_codes:
+            medcomm.ma_san_pham = generate_unique_product_code(used_product_codes)
+        else:
+            used_product_codes.add(code_upper)
         medcomm.don_gia_quy_doi = compute_conversion_prices(
             base_sale_price=medcomm.gia_ban,
             conversion_quantities=medcomm.so_luong_chuyen_doi_tuong_duong,
@@ -310,6 +322,9 @@ def recalculate_item_from_edit(
 
     medcomm = patch.medcomm.model_copy(deep=True)
     medcomm.loai_hang = canonicalize_category(medcomm.loai_hang)
+    medcomm.ten_nhom_san_pham = canonicalize_product_group(medcomm.ten_nhom_san_pham)
+    if medcomm.gia_dang_ky is None:
+        medcomm.gia_dang_ky = 0.0
     canon_unit = canonicalize_unit(medcomm.don_vi_tinh_nho_nhat)
     if canon_unit:
         medcomm.don_vi_tinh_nho_nhat = canon_unit
