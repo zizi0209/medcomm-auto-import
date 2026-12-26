@@ -16,7 +16,7 @@ if %errorlevel% neq 0 (
 )
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/3] Dang tao moi truong ao (.venv)...
+    echo [1/3] Dang tao moi truong ao .venv...
     python -m venv .venv
     if %errorlevel% neq 0 (
         echo [LOI] Khong tao duoc .venv.
@@ -35,7 +35,12 @@ if %errorlevel% neq 0 (
 )
 
 echo [3/3] Dang tao shortcut tren Desktop...
-powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desktop 'Mo Tool Nhap Thuoc.lnk')); $sc.TargetPath = (Join-Path '%~dp0' 'Mở Tool Nhập Thuốc.vbs'); $sc.WorkingDirectory = '%~dp0'; $sc.IconLocation = 'shell32.dll,21'; $sc.Save()"
+powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $root = (Get-Location).Path; $vbs = 'M' + [char]0x1EDF + ' Tool Nh' + [char]0x1EAD + 'p Thu' + [char]0x1ED1 + 'c.vbs'; $sc = $ws.CreateShortcut((Join-Path $desktop 'Mo Tool Nhap Thuoc.lnk')); $sc.TargetPath = (Join-Path $root $vbs); $sc.WorkingDirectory = $root; $sc.IconLocation = 'shell32.dll,21'; $sc.Save()"
+if %errorlevel% neq 0 (
+    echo [LOI] Khong tao duoc shortcut tren Desktop.
+    pause
+    exit /b 1
+)
 
 echo.
 echo [HOAN TAT] Da cai dat xong! Ban co the mo "Mo Tool Nhap Thuoc" tren Desktop.
