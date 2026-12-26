@@ -209,7 +209,9 @@ async function scanQueuedBatch() {
     renderQueuedFiles();
     renderWorkspace();
     loadMetaAndStats();
-    showToast(`Đã đọc ${state.invoices.length} hóa đơn.`, "success");
+    const autoRotatedCount = state.invoices.filter((inv) => inv.image_rotation && inv.image_rotation % 360 !== 0).length;
+    const rotateNote = autoRotatedCount > 0 ? ` (đã tự xoay thẳng ${autoRotatedCount} ảnh)` : "";
+    showToast(`Đã đọc ${state.invoices.length} hóa đơn${rotateNote}.`, "success");
   } catch (err) {
     showToast(`Lỗi đọc hóa đơn: ${err.message}`, "error");
   } finally {

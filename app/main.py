@@ -49,7 +49,7 @@ from app.services.image_processing import (
     rotate_stored_image,
     save_and_normalize_uploaded_image,
 )
-from app.services.local_ocr import extract_invoice_with_local_ocr
+from app.services.local_ocr import auto_orient_and_ocr, extract_invoice_with_local_ocr
 from app.services.medcomm_rules import (
     ALLOWED_CATEGORIES,
     ALLOWED_PRODUCT_GROUPS,
@@ -79,13 +79,14 @@ def _process_stored_image(
     active_keys = select_candidate_keys(db.list_api_keys(conn), db.utc_now_iso())
 
     if active_keys:
+        _, _, rotated_deg = auto_orient_and_ocr(image_path)
         image_b64, mime_type = encode_image_for_vision(image_path, max_dimension=2200)
         vision_result = extract_invoice_with_rotation(conn, image_b64, mime_type, settings)
         extraction = vision_result.extraction
         provider_used = vision_result.provider_used
         api_key_label = vision_result.api_key_label
         raw_json = vision_result.raw_json
-        final_rotation = image_rotation
+        final_rotation = (image_rotation + rotated_deg) % 360
     else:
         extraction, raw_json, rotated_deg = extract_invoice_with_local_ocr(image_path)
         provider_used = "local_ocr"

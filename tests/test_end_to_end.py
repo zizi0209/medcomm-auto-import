@@ -790,3 +790,44 @@ def test_truncated_image_returns_400_and_tall_invoice_scans_cleanly(tmp_path: Pa
     gray_tilted = np.array(tilted.convert("L"))
     angle = _detect_table_skew_angle(gray_tilted)
     assert 0.8 <= angle <= 2.5
+
+
+def test_rotated_invoices_auto_orient_and_extract_on_first_scan(tmp_path: Path) -> None:
+    workspace = _setup_workspace(tmp_path)
+    app = create_app(workspace)
+    client = TestClient(app)
+
+    upright = Image.new("RGB", (1200, 420), "white")
+    draw = ImageDraw.Draw(upright)
+    font = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 24)
+    draw.text((40, 30), "CONG TY DUOC PHAM TEST", fill="black", font=font)
+    draw.text((40, 85), "STT  Ten hang hoa              Lo       HD       DVT   SL    Don gia    Thanh tien", fill="black", font=font)
+    draw.text((40, 140), "1    Amoxicillin 500mg         LOT123   12/2028  Hop   5     100000     500000", fill="black", font=font)
+    draw.text((40, 210), "Tong cong: 500000", fill="black", font=font)
+
+    # Rotate upright image by 180 (upside down), 90 CCW (needs 90 CW), and 270 CCW (needs 270 CW).
+    cases = [
+        ("upside_down.jpg", 180, 180),
+        ("sideways_ccw90.jpg", 90, 90),
+        ("sideways_cw90.jpg", -90, 270),
+    ]
+    for filename, pil_ccw_angle, expected_cw_fix in cases:
+        rotated_input = upright.rotate(pil_ccw_angle, expand=True)
+        buf = BytesIO()
+        rotated_input.save(buf, format="JPEG", quality=92)
+
+        res = client.post(
+            "/api/invoices/scan",
+            files={"files": (filename, buf.getvalue(), "image/jpeg")},
+        )
+        assert res.status_code == 200
+        inv = res.json()["invoices"][0]
+        assert inv["image_rotation"] == expected_cw_fix
+        assert inv["ocr_total_amount"] == 500000.0
+        assert any("Amoxicillin" in item["invoice_name"] for item in inv["items"])
+
+        # Stored image returned to the UI must now be physically upright (landscape 1200x420).
+        img_res = client.get(f"/api/invoices/{inv['id']}/image")
+        assert img_res.status_code == 200
+        with Image.open(BytesIO(img_res.content)) as saved_img:
+            assert saved_img.size == (1200, 420)

@@ -210,9 +210,154 @@ def _ocr_from_gray(gray_img: np.ndarray) -> list[OcrWord]:
             tmp_path.unlink()
 
 
-def _score_ocr_readability(words: list[OcrWord]) -> int:
-    alnum_chars = sum(len(re.findall(r"[A-Za-z0-9]", w.text)) for w in words)
-    return len(words) * 3 + alnum_chars
+_ORIENTATION_PHRASES: tuple[str, ...] = (
+    "hoa don",
+    "ten hang",
+    "don gia",
+    "so luong",
+    "thanh tien",
+    "tong cong",
+    "tong tien",
+    "tien thue",
+    "thue gtgt",
+    "thanh toan",
+    "bang chu",
+    "nguoi mua",
+    "nguoi ban",
+    "cong ty",
+    "nha thuoc",
+    "quay thuoc",
+    "ma so thue",
+    "dia chi",
+    "dien thoai",
+    "han dung",
+    "so lo",
+    "tai khoan",
+    "ngan hang",
+    "truoc thue",
+    "sau thue",
+    "viet nam",
+    "don vi",
+    "unit price",
+    "vat amount",
+    "total payment",
+    "total amount",
+    "tax code",
+    "amount in words",
+)
+
+_ORIENTATION_TOKENS: frozenset[str] = frozenset(
+    {
+        "stt",
+        "dvt",
+        "vat",
+        "gtgt",
+        "hsd",
+        "hop",
+        "vien",
+        "chai",
+        "tuyp",
+        "bich",
+        "goi",
+        "ong",
+        "unit",
+        "quantity",
+        "price",
+        "amount",
+        "total",
+        "description",
+        "customer",
+        "seller",
+        "address",
+        "invoice",
+        "company",
+        "bank",
+        "thuoc",
+        "duoc",
+        "khach",
+        "ngay",
+        "thang",
+    }
+)
+
+_ORIENTATION_GARBAGE_RE = re.compile(r"[øØß€£¥¡¿•§µ~^*\\|`]|(?<=\w)[!?;](?=\w)")
+
+
+@dataclass(frozen=True)
+class _OrientationEvaluation:
+    """Readability and invoice-structure metrics for a single image rotation."""
+
+    degrees_cw: int
+    words: list[OcrWord]
+    gray: np.ndarray
+    header_col_count: int
+    keyword_hits: int
+    clean_words: int
+    garbage_words: int
+    score: float
+
+
+def _evaluate_orientation(
+    degrees_cw: int,
+    words: list[OcrWord],
+    gray: np.ndarray,
+) -> _OrientationEvaluation:
+    """Score how likely an OCR pass is reading an upright Vietnamese/English invoice."""
+    rows = group_words_into_rows(words)
+    _, bounds = _detect_bilingual_header_columns(rows, gray)
+    header_col_count = len(bounds)
+
+    norm_text = normalize_fuzzy_key(" ".join(w.text for w in words))
+    norm_tokens = set(norm_text.split())
+    phrase_hits = sum(2 for phrase in _ORIENTATION_PHRASES if phrase in norm_text)
+    token_hits = sum(1 for token in _ORIENTATION_TOKENS if token in norm_tokens)
+    keyword_hits = phrase_hits + token_hits
+
+    garbage_words = sum(1 for w in words if _ORIENTATION_GARBAGE_RE.search(w.text))
+    clean_words = sum(
+        1
+        for w in words
+        if not _ORIENTATION_GARBAGE_RE.search(w.text) and re.search(r"[A-Za-z0-9]", w.text)
+    )
+    score = (
+        header_col_count * 40.0
+        + keyword_hits * 25.0
+        + clean_words * 2.0
+        - garbage_words * 4.0
+    )
+    return _OrientationEvaluation(
+        degrees_cw=degrees_cw,
+        words=words,
+        gray=gray,
+        header_col_count=header_col_count,
+        keyword_hits=keyword_hits,
+        clean_words=clean_words,
+        garbage_words=garbage_words,
+        score=score,
+    )
+
+
+def _is_clearly_upright(evaluation: _OrientationEvaluation) -> bool:
+    """Return True when OCR structure and invoice keywords unambiguously confirm upright text."""
+    if evaluation.header_col_count >= 5 and evaluation.keyword_hits >= 3:
+        return True
+    total_words = len(evaluation.words)
+    clean_ratio = (evaluation.clean_words / total_words) if total_words > 0 else 0.0
+    return evaluation.keyword_hits >= 6 and total_words >= 12 and clean_ratio >= 0.70
+
+
+def _is_better_orientation(
+    candidate: _OrientationEvaluation,
+    current_best: _OrientationEvaluation,
+) -> bool:
+    """Prefer rotated candidates only when they meaningfully improve readability over 0 degrees."""
+    if current_best.degrees_cw == 0:
+        if candidate.header_col_count >= 5 and current_best.header_col_count < 5:
+            return True
+        if candidate.keyword_hits >= current_best.keyword_hits + 2 and candidate.score > current_best.score:
+            return True
+        return candidate.score > max(current_best.score * 1.15, current_best.score + 20.0)
+    return candidate.score > current_best.score
 
 
 def auto_orient_and_ocr(image_path: Path) -> tuple[list[OcrWord], np.ndarray, int]:
@@ -221,27 +366,24 @@ def auto_orient_and_ocr(image_path: Path) -> tuple[list[OcrWord], np.ndarray, in
         base = img.convert("RGB")
         gray_0 = _prepare_ocr_gray(base)
         words_0 = _ocr_from_gray(gray_0)
+        best = _evaluate_orientation(0, words_0, gray_0)
 
-        best_deg = 0
-        best_words = words_0
-        best_gray = gray_0
-        best_score = _score_ocr_readability(words_0)
-
-        if len(words_0) < 20:
-            for deg in (270, 90, 180):
+        if not _is_clearly_upright(best):
+            # Upside-down pages still yield many garbled horizontal tokens, so probe 180 deg first.
+            candidate_angles = (180, 90, 270) if len(words_0) >= 15 else (90, 270, 180)
+            for deg in candidate_angles:
                 rotated = base.rotate(-deg, expand=True)
                 cand_gray = _prepare_ocr_gray(rotated)
                 cand_words = _ocr_from_gray(cand_gray)
-                cand_score = _score_ocr_readability(cand_words)
-                if cand_score > best_score * 1.4 and len(cand_words) > len(best_words) + 10:
-                    best_deg = deg
-                    best_words = cand_words
-                    best_gray = cand_gray
-                    best_score = cand_score
+                cand_eval = _evaluate_orientation(deg, cand_words, cand_gray)
+                if _is_better_orientation(cand_eval, best):
+                    best = cand_eval
+                    if _is_clearly_upright(best):
+                        break
 
-    if best_deg != 0:
-        rotate_stored_image(image_path, best_deg)
-    return best_words, best_gray, best_deg
+    if best.degrees_cw != 0:
+        rotate_stored_image(image_path, best.degrees_cw)
+    return best.words, best.gray, best.degrees_cw
 
 
 def group_words_into_rows(words: list[OcrWord]) -> list[list[OcrWord]]:
