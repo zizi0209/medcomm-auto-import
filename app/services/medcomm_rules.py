@@ -209,64 +209,69 @@ def generate_unique_product_code(used_codes: set[str]) -> str:
             return candidate
 
 
-def validate_medcomm_row(row: MedcommExportRow) -> list[str]:
-    """Validate a MedcommExportRow against Medcomm import rules in SPEC.md."""
-    errors: list[str] = []
+def find_invalid_medcomm_columns(row: MedcommExportRow) -> dict[int, str]:
+    """Return 1-based Medcomm Excel column indices (1..23) mapped to validation error messages."""
+    errors_by_col: dict[int, str] = {}
     category = row.loai_hang.strip()
     if category not in ALLOWED_CATEGORIES:
-        errors.append("Loại hàng(*) phải là Dược phẩm, Vật tư y tế hoặc Sản phẩm khác.")
+        errors_by_col[1] = "Loại hàng(*) phải là Dược phẩm, Vật tư y tế hoặc Sản phẩm khác."
 
     if not row.ma_san_pham.strip():
-        errors.append("Thiếu Mã sản phẩm.")
+        errors_by_col[3] = "Thiếu Mã sản phẩm."
 
     product_group = canonicalize_product_group(row.ten_nhom_san_pham)
     if product_group not in ALLOWED_PRODUCT_GROUPS:
-        errors.append(
+        errors_by_col[8] = (
             "Tên nhóm sản phẩm phải là 'Nhóm sản phẩm mặc định' hoặc 'Kiểm soát đặc biệt'."
         )
 
     if row.gia_dang_ky is not None and row.gia_dang_ky < 0:
-        errors.append("Giá đăng ký không hợp lệ (>= 0).")
+        errors_by_col[10] = "Giá đăng ký không hợp lệ (>= 0)."
 
     has_dqg = bool(row.ma_duoc_quoc_gia.strip())
     if row.gia_ban is None or row.gia_ban <= 0:
-        errors.append("Thiếu hoặc sai Giá bán (*) (> 0).")
+        errors_by_col[11] = "Thiếu hoặc sai Giá bán (*) (> 0)."
 
     if row.don_vi_tinh_nho_nhat.strip():
         if canonicalize_unit(row.don_vi_tinh_nho_nhat) == "":
-            errors.append(
+            errors_by_col[9] = (
                 f"Đơn vị tính nhỏ nhất '{row.don_vi_tinh_nho_nhat}' không thuộc danh mục 46 đơn vị chuẩn."
             )
 
     if category == "Vật tư y tế" or category == "Sản phẩm khác":
         if not row.ten_san_pham.strip():
-            errors.append("Thiếu Tên sản phẩm (*).")
+            errors_by_col[5] = "Thiếu Tên sản phẩm (*)."
         if not row.don_vi_tinh_nho_nhat.strip():
-            errors.append("Thiếu Đơn vị tính nhỏ nhất (*).")
-        return errors
+            errors_by_col[9] = "Thiếu Đơn vị tính nhỏ nhất (*)."
+        return errors_by_col
 
     if category == "Dược phẩm" and has_dqg:
         if not row.lieu_dung.strip():
-            errors.append("Thiếu Liều dùng (*).")
+            errors_by_col[17] = "Thiếu Liều dùng (*)."
         if not row.duong_dung.strip():
-            errors.append("Thiếu Đường dùng (*).")
-        return errors
+            errors_by_col[20] = "Thiếu Đường dùng (*)."
+        return errors_by_col
 
     if category == "Dược phẩm":
-        required_pairs: list[tuple[str, str]] = [
-            (row.ten_san_pham, "Tên sản phẩm (*)"),
-            (row.so_dang_ky, "Số đăng ký (*)"),
-            (row.don_vi_tinh_nho_nhat, "Đơn vị tính nhỏ nhất (*)"),
-            (row.nuoc_san_xuat, "Nước sản xuất (*)"),
-            (row.hang_san_xuat, "Hãng sản xuất (*)"),
-            (row.lieu_dung, "Liều dùng (*)"),
-            (row.hoat_chat_chinh, "Hoạt chất chính (*)"),
-            (row.ham_luong_nong_do, "Hàm lượng/ Nồng độ (*)"),
-            (row.duong_dung, "Đường dùng (*)"),
-            (row.dang_dong_goi, "Dạng đóng gói (*)"),
+        required_columns: list[tuple[int, str, str]] = [
+            (5, row.ten_san_pham, "Tên sản phẩm (*)"),
+            (7, row.so_dang_ky, "Số đăng ký (*)"),
+            (9, row.don_vi_tinh_nho_nhat, "Đơn vị tính nhỏ nhất (*)"),
+            (15, row.nuoc_san_xuat, "Nước sản xuất (*)"),
+            (16, row.hang_san_xuat, "Hãng sản xuất (*)"),
+            (17, row.lieu_dung, "Liều dùng (*)"),
+            (18, row.hoat_chat_chinh, "Hoạt chất chính (*)"),
+            (19, row.ham_luong_nong_do, "Hàm lượng/ Nồng độ (*)"),
+            (20, row.duong_dung, "Đường dùng (*)"),
+            (21, row.dang_dong_goi, "Dạng đóng gói (*)"),
         ]
-        for value, label in required_pairs:
-            if not value.strip():
-                errors.append(f"Thiếu {label}.")
+        for col_idx, value, label in required_columns:
+            if not value.strip() and col_idx not in errors_by_col:
+                errors_by_col[col_idx] = f"Thiếu {label}."
 
-    return errors
+    return errors_by_col
+
+
+def validate_medcomm_row(row: MedcommExportRow) -> list[str]:
+    """Validate a MedcommExportRow against Medcomm import rules in SPEC.md."""
+    return list(find_invalid_medcomm_columns(row).values())

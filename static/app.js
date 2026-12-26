@@ -890,13 +890,6 @@ function focusMissingTarget(target, resetFilter) {
 async function exportMedcommExcel() {
   if (state.invoices.length === 0) return;
   const missing = findAllMissingTargets(state.invoices);
-  if (missing.length > 0) {
-    const first = missing[0];
-    focusMissingTarget(first, true);
-    const extra = missing.length > 1 ? ` (+${missing.length - 1} ô khác)` : "";
-    showToast(`Dòng ${first.rowNumber} (${first.productName}) còn thiếu ${first.label}${extra}.`, "warn");
-    return;
-  }
 
   const saveToCache = $("chk-save-cache").checked;
   try {
@@ -910,6 +903,8 @@ async function exportMedcommExcel() {
     });
     const blob = await res.blob();
     const filename = res.headers.get("X-Saved-File") || "MauNhapDanhMucSanPham_Medcomm.xlsx";
+    const headerMissing = parseInt(res.headers.get("X-Missing-Cells") || "", 10);
+    const missingCount = Number.isFinite(headerMissing) ? headerMissing : missing.length;
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -919,7 +914,14 @@ async function exportMedcommExcel() {
     link.remove();
     URL.revokeObjectURL(url);
     loadMetaAndStats();
-    showToast(`Xuất file thành công: ${filename}`, "success");
+    if (missingCount > 0) {
+      showToast(
+        `Đã xuất file ${filename} (tô đỏ ${missingCount} ô còn thiếu trong Excel để dễ chỉnh).`,
+        "warn"
+      );
+    } else {
+      showToast(`Xuất file thành công: ${filename}`, "success");
+    }
   } catch (err) {
     showToast(`Không thể xuất Excel: ${err.message}`, "warn");
   }

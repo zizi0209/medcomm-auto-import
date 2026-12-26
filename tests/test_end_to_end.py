@@ -312,12 +312,32 @@ def test_full_api_dav_enrichment_edit_profit_and_excel_export(tmp_path: Path) ->
     assert edit_res.json()["row_color"] == "red"
     assert any("Số đăng ký" in err for err in edit_res.json()["validation_errors"])
 
-    # Exporting with invalid row fails explicitly with HTTP 400
-    bad_export = client.post(
+    # Exporting with missing required fields still succeeds and highlights missing cells in red
+    partial_export = client.post(
         "/api/invoices/export",
         json={"invoice_ids": [inv.id], "save_to_cache": False},
     )
-    assert bad_export.status_code == 400
+    assert partial_export.status_code == 200
+    assert int(partial_export.headers["X-Missing-Cells"]) >= 1
+    partial_wb = openpyxl.load_workbook(BytesIO(partial_export.content))
+    partial_ws = partial_wb.worksheets[0]
+    # Col 7 (Số đăng ký (*)) is empty and highlighted red; Col 5 (Tên sản phẩm (*)) is filled and unhighlighted
+    sdk_cell = partial_ws.cell(2, 7)
+    name_cell = partial_ws.cell(2, 5)
+    assert sdk_cell.value is None
+    assert sdk_cell.fill.fill_type == "solid"
+    assert sdk_cell.fill.start_color.rgb in ("00FF9999", "FFFF9999")
+    assert name_cell.fill.fill_type is None
+    # A high-priority Conditional Formatting rule must also target G2 so it beats template yellow fills in Excel
+    g2_cf_rules = [
+        rule
+        for cf in partial_ws.conditional_formatting
+        if "G2" in str(cf.sqref)
+        for rule in cf.rules
+    ]
+    assert len(g2_cf_rules) == 1
+    assert g2_cf_rules[0].stopIfTrue is True
+    assert g2_cf_rules[0].priority == 1
 
     # Apply DAV entry back onto the item -> fixes SĐK/DQG and clears red status
     dav_search = client.get("/api/catalog/dav/search?q=Amoxicillin").json()

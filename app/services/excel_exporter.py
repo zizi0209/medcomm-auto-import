@@ -8,17 +8,27 @@ import re
 import warnings
 import zipfile
 import openpyxl
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.styles import Border, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.worksheet import Worksheet
 from app.models import InvoiceRecord, MedcommExportRow
 from app.services.medcomm_rules import (
     MEDCOMM_HEADERS,
     canonicalize_product_group,
-    validate_medcomm_row,
+    find_invalid_medcomm_columns,
 )
 
 
 _EMPTY_NUMERIC_CELL_RE = re.compile(r'(<c\b[^>]*?)\s+t="n"(></c>|/>)')
+_MISSING_CELL_FILL = PatternFill(fill_type="solid", start_color="FFFF9999", end_color="FFFF9999")
+_MISSING_CELL_BORDER = Border(
+    left=Side(style="medium", color="FFDC2626"),
+    right=Side(style="medium", color="FFDC2626"),
+    top=Side(style="medium", color="FFDC2626"),
+    bottom=Side(style="medium", color="FFDC2626"),
+)
 
 
 def _strip_empty_numeric_cell_types(xlsx_bytes: bytes) -> bytes:
@@ -69,6 +79,25 @@ def _row_to_excel_values(row: MedcommExportRow) -> list[str | float | None]:
     ]
 
 
+def _build_missing_cell_formula(coord: str, col_idx: int, val: str | float | None) -> str:
+    if val is None:
+        return f"LEN(TRIM({coord}))=0"
+    if col_idx == 11:
+        return f"OR(LEN(TRIM({coord}))=0,{coord}<=0)"
+    if col_idx == 10:
+        return f"{coord}<0"
+    escaped = str(val).strip().replace('"', '""')
+    return f'TRIM({coord})="{escaped}"'
+
+
+def _shift_template_cf_priorities(ws: Worksheet, offset: int) -> None:
+    """Shift template Conditional Formatting priorities down so missing-cell red rules win."""
+    for cf in ws.conditional_formatting:
+        for rule in cf.rules:
+            if rule.priority is not None:
+                rule.priority += offset
+
+
 def _capture_sample_styles(ws: Worksheet, sample_row: int, col_count: int) -> list[tuple[object, object, str]]:
     styles: list[tuple[object, object, str]] = []
     for col_idx in range(1, col_count + 1):
@@ -81,13 +110,13 @@ def export_invoices_to_medcomm_excel(
     invoices: list[InvoiceRecord],
     template_path: Path,
     output_dir: Path,
-) -> tuple[Path, bytes]:
-    """Validate all invoice items and generate a Medcomm-compliant .xlsx workbook."""
+) -> tuple[Path, bytes, int]:
+    """Generate a Medcomm .xlsx workbook, highlighting missing/invalid cells in red."""
     if not template_path.exists():
         raise FileNotFoundError(f"Medcomm Excel template not found at '{template_path}'.")
 
     export_rows: list[MedcommExportRow] = []
-    validation_failures: list[str] = []
+    invalid_cols_per_row: list[dict[int, str]] = []
     seen_product_codes: dict[str, int] = {}
     seen_barcodes: dict[str, int] = {}
     row_counter = 0
@@ -95,11 +124,11 @@ def export_invoices_to_medcomm_excel(
     for invoice in invoices:
         for item in invoice.items:
             row_counter += 1
-            errors = validate_medcomm_row(item.medcomm)
+            invalid_cols = find_invalid_medcomm_columns(item.medcomm)
             code_key = item.medcomm.ma_san_pham.strip().upper()
             if code_key:
                 if code_key in seen_product_codes:
-                    errors.append(
+                    invalid_cols[3] = (
                         f"Mã sản phẩm '{item.medcomm.ma_san_pham.strip()}' bị trùng với dòng {seen_product_codes[code_key]}."
                     )
                 else:
@@ -107,24 +136,16 @@ def export_invoices_to_medcomm_excel(
             barcode_key = item.medcomm.ma_barcode.strip().upper()
             if barcode_key:
                 if barcode_key in seen_barcodes:
-                    errors.append(
+                    invalid_cols[4] = (
                         f"Mã barcode '{item.medcomm.ma_barcode.strip()}' bị trùng với dòng {seen_barcodes[barcode_key]}."
                     )
                 else:
                     seen_barcodes[barcode_key] = row_counter
-            if errors:
-                label = item.medcomm.ten_san_pham or item.invoice_name or f"Dòng {row_counter}"
-                validation_failures.append(f"Dòng {row_counter} ({label}): {'; '.join(errors)}")
             export_rows.append(item.medcomm)
+            invalid_cols_per_row.append(invalid_cols)
 
     if not export_rows:
         raise ValueError("Không có mặt hàng nào để xuất file Excel.")
-
-    if validation_failures:
-        joined = "\n".join(validation_failures)
-        raise ValueError(
-            f"Dữ liệu chưa đạt chuẩn Medcomm tại {len(validation_failures)} dòng:\n{joined}"
-        )
 
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Data Validation extension is not supported")
@@ -140,17 +161,42 @@ def export_invoices_to_medcomm_excel(
     for row_idx in [r for r in ws.row_dimensions if r >= 2]:
         del ws.row_dimensions[row_idx]
 
-    for idx, medcomm_row in enumerate(export_rows):
+    missing_cell_count = 0
+    invalid_cf_targets: list[tuple[str, str]] = []
+    for idx, (medcomm_row, invalid_cols) in enumerate(zip(export_rows, invalid_cols_per_row)):
         excel_row_idx = idx + 2
         values = _row_to_excel_values(medcomm_row)
         for col_idx, val in enumerate(values, start=1):
-            if val is None:
+            is_invalid = col_idx in invalid_cols
+            if val is None and not is_invalid:
                 continue
-            cell = ws.cell(row=excel_row_idx, column=col_idx, value=val)
+            cell = ws.cell(row=excel_row_idx, column=col_idx)
+            if val is not None:
+                cell.value = val
             font_style, align_style, num_fmt = sample_styles[col_idx - 1]
             cell.font = copy(font_style)
             cell.alignment = copy(align_style)
             cell.number_format = num_fmt
+            if is_invalid:
+                cell.fill = copy(_MISSING_CELL_FILL)
+                cell.border = copy(_MISSING_CELL_BORDER)
+                coord = f"{get_column_letter(col_idx)}{excel_row_idx}"
+                invalid_cf_targets.append((coord, _build_missing_cell_formula(coord, col_idx, val)))
+                missing_cell_count += 1
+
+    if invalid_cf_targets:
+        # Template sheet has yellow Conditional Formatting over A/E/G/I/K/O:V;
+        # add top-priority stopIfTrue red rules so missing cells stand out over yellow.
+        _shift_template_cf_priorities(ws, offset=len(invalid_cf_targets) + 50)
+        for cf_priority, (coord, formula) in enumerate(invalid_cf_targets, start=1):
+            rule = FormulaRule(
+                formula=[formula],
+                stopIfTrue=True,
+                fill=copy(_MISSING_CELL_FILL),
+                border=copy(_MISSING_CELL_BORDER),
+            )
+            rule.priority = cf_priority
+            ws.conditional_formatting.add(coord, rule)
 
     notes_sheet_name = wb.sheetnames[1]
     max_dv_row = max(200, len(export_rows) + 50)
@@ -178,4 +224,4 @@ def export_invoices_to_medcomm_excel(
     wb.close()
     xlsx_bytes = _strip_empty_numeric_cell_types(buffer.getvalue())
     output_path.write_bytes(xlsx_bytes)
-    return output_path, xlsx_bytes
+    return output_path, xlsx_bytes, missing_cell_count

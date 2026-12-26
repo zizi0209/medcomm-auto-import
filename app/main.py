@@ -571,7 +571,7 @@ def create_app(base_dir: Path) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         try:
-            output_path, xlsx_bytes = export_invoices_to_medcomm_excel(
+            output_path, xlsx_bytes, missing_cell_count = export_invoices_to_medcomm_excel(
                 invoices=invoices,
                 template_path=paths.template_path,
                 output_dir=paths.output_excel_dir,
@@ -582,6 +582,8 @@ def create_app(base_dir: Path) -> FastAPI:
         if payload.save_to_cache:
             for invoice in invoices:
                 for item in invoice.items:
+                    if item.validation_errors:
+                        continue
                     db.upsert_approved_product(
                         conn=conn,
                         invoice_name_norm=normalize_fuzzy_key(item.invoice_name),
@@ -595,6 +597,7 @@ def create_app(base_dir: Path) -> FastAPI:
         headers = {
             "Content-Disposition": f'attachment; filename="{output_path.name}"',
             "X-Saved-File": output_path.name,
+            "X-Missing-Cells": str(missing_cell_count),
         }
         return StreamingResponse(
             BytesIO(xlsx_bytes),
