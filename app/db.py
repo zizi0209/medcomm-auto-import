@@ -23,6 +23,7 @@ from app.services.medcomm_rules import (
     DEFAULT_PRODUCT_GROUP,
     canonicalize_product_group,
     generate_unique_product_code,
+    normalize_fuzzy_key,
     validate_medcomm_row,
 )
 from app.services.dav_matching import (
@@ -736,6 +737,7 @@ def _query_local_dav_candidates(
     so_dang_ky: str,
     query_text: str,
     limit: int,
+    allow_raw_fallback: bool,
 ) -> list[DavCatalogEntry]:
     results: list[DavCatalogEntry] = []
     seen_ids: set[int] = set()
@@ -753,6 +755,8 @@ def _query_local_dav_candidates(
                 results.append(entry)
 
     tokens = extract_meaningful_tokens(query_text)
+    if not tokens and allow_raw_fallback:
+        tokens = [tok for tok in normalize_fuzzy_key(query_text).split() if len(tok) >= 2]
     if tokens:
         clauses: list[str] = []
         params: list[object] = []
@@ -783,6 +787,7 @@ def search_dav_catalog(
         so_dang_ky=so_dang_ky,
         query_text=name_norm,
         limit=limit,
+        allow_raw_fallback=True,
     )
     if not candidates:
         return []
@@ -818,6 +823,7 @@ def find_best_dav_match(
         so_dang_ky=so_dang_ky,
         query_text=f"{product_name} {active_ingredient}",
         limit=50,
+        allow_raw_fallback=False,
     )
     if not candidates:
         return None
@@ -828,7 +834,7 @@ def find_best_dav_match(
         active_ingredient=active_ingredient,
         strength=strength,
         manufacturer=manufacturer,
-        min_score=40,
+        min_score=55,
     )
 
 

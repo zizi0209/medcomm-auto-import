@@ -12,7 +12,10 @@ import numpy as np
 from PIL import Image
 from app.models import VisionExtractedItem, VisionInvoiceExtraction
 from app.services.image_processing import rotate_stored_image
-from app.services.invoice_inference import infer_medcomm_fields_from_invoice_name
+from app.services.invoice_inference import (
+    clean_ocr_invoice_product_text,
+    infer_medcomm_fields_from_invoice_name,
+)
 from app.services.medcomm_rules import canonicalize_unit, normalize_fuzzy_key
 from app.services.pricing import infer_conversion_from_shorthand
 
@@ -124,8 +127,54 @@ def run_windows_ocr(image_path: Path) -> list[OcrWord]:
     ]
 
 
+def _detect_table_skew_angle(gray_img: np.ndarray) -> float:
+    """Estimate dominant horizontal table-line skew angle in degrees, or 0.0 if upright."""
+    h, w = gray_img.shape
+    if h < 120 or w < 240:
+        return 0.0
+    inv = 255 - gray_img
+    thr = cv2.adaptiveThreshold(inv, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -8)
+    horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(80, w // 10), 1))
+    horiz = cv2.morphologyEx(thr, cv2.MORPH_OPEN, horiz_k)
+    lines = cv2.HoughLinesP(
+        horiz,
+        1,
+        np.pi / 1800,
+        threshold=150,
+        minLineLength=max(120, w // 5),
+        maxLineGap=20,
+    )
+    if lines is None:
+        return 0.0
+    angles: list[float] = []
+    for line in lines:
+        x1, y1, x2, y2 = line[0]
+        if abs(x2 - x1) > 80:
+            ang = float(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+            if -8.0 <= ang <= 8.0:
+                angles.append(ang)
+    if not angles:
+        return 0.0
+    median_ang = float(np.median(angles))
+    return median_ang if abs(median_ang) >= 0.8 else 0.0
+
+
+def _rotate_gray_small_angle(gray_img: np.ndarray, angle_deg: float) -> np.ndarray:
+    if abs(angle_deg) < 0.8:
+        return gray_img
+    h, w = gray_img.shape
+    matrix = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+    return cv2.warpAffine(
+        gray_img,
+        matrix,
+        (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
 def _prepare_ocr_gray(pil_img: Image.Image) -> np.ndarray:
-    """Apply CLAHE contrast enhancement and upscale so small table text/units read clearly."""
+    """Apply CLAHE contrast enhancement, upscale small text, and deskew tilted table scans."""
     rgb = np.array(pil_img.convert("RGB"))
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
@@ -134,7 +183,8 @@ def _prepare_ocr_gray(pil_img: Image.Image) -> np.ndarray:
     scale = 2.0 if w < 1800 else (1.5 if w < 3000 else 1.0)
     if scale > 1.0:
         clahe = cv2.resize(clahe, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    return clahe
+    skew_angle = _detect_table_skew_angle(clahe)
+    return _rotate_gray_small_angle(clahe, skew_angle)
 
 
 def _ocr_from_gray(gray_img: np.ndarray) -> list[OcrWord]:
@@ -254,9 +304,9 @@ def _parse_money_token(token: str) -> float | None:
             clean = clean.replace(".", "").replace(",", ".")
         else:
             clean = clean.replace(",", "")
-    elif clean.count(".") >= 2 or (clean.count(".") == 1 and len(clean.split(".")[1]) == 3):
+    elif clean.count(".") >= 2 or (clean.count(".") == 1 and len(clean.split(".")[1]) in (3, 6, 9)):
         clean = clean.replace(".", "")
-    elif clean.count(",") >= 2 or (clean.count(",") == 1 and len(clean.split(",")[1]) == 3):
+    elif clean.count(",") >= 2 or (clean.count(",") == 1 and len(clean.split(",")[1]) in (3, 6, 9)):
         clean = clean.replace(",", "")
     else:
         clean = clean.replace(",", ".")
@@ -456,19 +506,33 @@ def _is_header_or_column_index_row(row: list[OcrWord], text_norm: str) -> bool:
     return False
 
 
-def _is_summary_row(text_norm: str) -> bool:
+def _is_summary_row(text_norm: str, raw_text: str) -> bool:
     stop_phrases = (
         "tong cong",
         "cong tien",
         "thanh toan",
         "tien thue gtgt",
         "bang chu",
+        "viet bang",
+        "amount in words",
+        "total amount",
+        "total vat",
+        "total payment",
         "nguoi mua",
         "nguoi ban",
+        "ngtr i",
+        "ngubi",
         "giam doc",
         "tong tien",
+        "tong tibn",
+        "tong tion",
     )
-    return any(phrase in text_norm for phrase in stop_phrases)
+    if any(phrase in text_norm for phrase in stop_phrases):
+        return True
+    raw_lower = raw_text.lower()
+    if "(total" in raw_lower or "(customer)" in raw_lower or "(seller)" in raw_lower:
+        return True
+    return False
 
 
 def _bucket_row_words(
@@ -595,22 +659,23 @@ def _build_local_extracted_item(
     tien_thue: float,
     thanh_tien: float,
 ) -> VisionExtractedItem:
+    cleaned_name = clean_ocr_invoice_product_text(ten_hang)
     clean_unit = _normalize_ocr_unit(don_vi)
     smallest_unit, conv_unit, conv_qty, pack_units = infer_conversion_from_shorthand(
         invoice_unit=clean_unit,
-        product_text=ten_hang,
+        product_text=cleaned_name,
     )
     if not clean_unit and conv_unit:
         clean_unit = "Vỉ" if normalize_fuzzy_key(conv_unit) == "vi" else "Hộp"
 
     inferred = infer_medcomm_fields_from_invoice_name(
-        invoice_name=ten_hang,
+        invoice_name=cleaned_name,
         invoice_unit=clean_unit,
         default_dosage_rule="HDSD",
     )
 
     return VisionExtractedItem(
-        ten_hang_hoa_don=ten_hang,
+        ten_hang_hoa_don=cleaned_name,
         so_lo=so_lo,
         han_dung=_normalize_expiry(han_dung),
         don_vi_hoa_don=clean_unit,
@@ -621,7 +686,7 @@ def _build_local_extracted_item(
         tien_thue=tien_thue,
         thanh_tien_sau_vat=thanh_tien,
         loai_hang=inferred.loai_hang,
-        ten_san_pham_chuan=ten_hang,
+        ten_san_pham_chuan=inferred.ten_san_pham_chuan,
         ten_viet_tat=inferred.ten_viet_tat,
         so_dang_ky_goi_y="",
         don_vi_tinh_nho_nhat=smallest_unit,
@@ -639,22 +704,262 @@ def _build_local_extracted_item(
     )
 
 
+@dataclass
+class _GroupedItemBand:
+    """Grouped OCR sub-rows belonging to a single invoice line item."""
+
+    y_min: float
+    y_max: float
+    last_y_center: float
+    has_stt: bool
+    has_nums: bool
+    ten_parts: list[str]
+    merged_buckets: dict[str, str]
+
+
+def _score_product_name_readability(raw_text: str) -> int:
+    cleaned = clean_ocr_invoice_product_text(raw_text)
+    if not cleaned:
+        return 0
+    alnum = len(re.findall(r"[A-Za-zÀ-ỹ0-9]", cleaned))
+    bonus = 0
+    if re.search(r"\([^()]{2,}\)", cleaned):
+        bonus += 8
+    if re.search(r"\b[VHC]/\d+", cleaned, flags=re.IGNORECASE):
+        bonus += 6
+    if re.search(r"\b\d+\s*(?:mg|mcg|ml|g|%)\b", cleaned, flags=re.IGNORECASE):
+        bonus += 4
+    return alnum + bonus
+
+
+def _remove_table_lines_from_cell(cell: np.ndarray) -> np.ndarray:
+    """Erase border-edge vertical/horizontal table lines without eroding interior glyphs."""
+    h, w = cell.shape
+    if h < 16 or w < 30:
+        return cell
+    inv = 255 - cell
+    thr = cv2.adaptiveThreshold(inv, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -8)
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(30, int(h * 0.70))))
+    vlines = cv2.morphologyEx(thr, cv2.MORPH_OPEN, vk)
+    # Only erase vertical borders near left/right cell edges so 'I'/'l' inside text stays intact.
+    edge_pad = min(18, w // 6)
+    vlines[:, edge_pad : w - edge_pad] = 0
+    mask = cv2.dilate(vlines, np.ones((3, 3), np.uint8))
+    bg_val = int(np.percentile(cell, 85))
+    cleaned = cell.copy()
+    cleaned[mask > 0] = bg_val
+    blur = cv2.GaussianBlur(cleaned, (0, 0), 1.0)
+    return cv2.addWeighted(cleaned, 1.3, blur, -0.3, 0)
+
+
+def _reconcile_product_name_ocr(full_page_raw: str, cell_crop_raw: str) -> str:
+    """Pick the higher-quality OCR reading and merge any missing maker or pack tag from the other."""
+    full_clean = clean_ocr_invoice_product_text(full_page_raw)
+    cell_clean = clean_ocr_invoice_product_text(cell_crop_raw)
+    if not full_clean:
+        return cell_clean
+    if not cell_clean:
+        return full_clean
+
+    full_score = _score_product_name_readability(full_clean)
+    cell_score = _score_product_name_readability(cell_clean)
+    primary, secondary = (cell_clean, full_clean) if cell_score > full_score else (full_clean, cell_clean)
+
+    # Preserve a parenthetical maker/tag (e.g. (3/2), (XN150), (NGỌC LIÊN)) if primary dropped it.
+    if not re.search(r"\([^()]{2,}\)", primary):
+        sec_paren = re.search(r"\(([^()]{2,})\)\s*$", secondary)
+        if sec_paren:
+            primary = f"{primary} ({sec_paren.group(1)})".strip()
+    return primary
+
+
+def _ocr_product_name_cells(
+    image_path: Path,
+    bands: list[_GroupedItemBand],
+    ten_bounds: tuple[float, float],
+    gray_shape: tuple[int, int],
+    median_word_h: float,
+) -> list[str]:
+    """Run one batched Windows OCR pass on border-cleaned, upscaled product-name cells."""
+    if not bands:
+        return []
+    x_left_raw, x_right_raw = ten_bounds
+    if x_right_raw >= 1e8 or x_right_raw - x_left_raw < 80:
+        return ["" for _ in bands]
+
+    with Image.open(image_path) as img:
+        rgb = np.array(img.convert("RGB"))
+    green = rgb[:, :, 1]
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(green)
+    if clahe.shape != gray_shape:
+        clahe = cv2.resize(clahe, (gray_shape[1], gray_shape[0]), interpolation=cv2.INTER_CUBIC)
+    skew_angle = _detect_table_skew_angle(clahe)
+    clahe = _rotate_gray_small_angle(clahe, skew_angle)
+
+    x1 = max(0, int(x_left_raw) + (5 if (x_right_raw - x_left_raw) > 150 else 2))
+    x2 = min(clahe.shape[1], int(x_right_raw) - (5 if (x_right_raw - x_left_raw) > 150 else 2))
+    if x2 - x1 < 40:
+        return ["" for _ in bands]
+
+    cell_scale = 1.6 if median_word_h < 50.0 else 1.0
+    target_w = max(40, int((x2 - x1) * cell_scale))
+    gap = 60
+    strip_parts: list[np.ndarray] = [np.full((30, target_w), 255, dtype=np.uint8)]
+    y_ranges: list[tuple[int, int]] = []
+    cur_y = 30
+
+    for idx, band in enumerate(bands):
+        top = int(band.y_min - 18) if idx == 0 else int((bands[idx - 1].y_max + band.y_min) / 2.0)
+        bot = int(band.y_max + 45) if idx == len(bands) - 1 else int((band.y_max + bands[idx + 1].y_min) / 2.0)
+        top = max(0, min(clahe.shape[0] - 20, top))
+        bot = min(clahe.shape[0], max(top + 20, bot))
+        crop = _remove_table_lines_from_cell(clahe[top:bot, x1:x2])
+        if cell_scale > 1.0:
+            crop = cv2.resize(
+                crop,
+                (target_w, max(12, int(crop.shape[0] * cell_scale))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        strip_parts.append(crop)
+        y_ranges.append((cur_y, cur_y + crop.shape[0]))
+        cur_y += crop.shape[0]
+        strip_parts.append(np.full((gap, target_w), 255, dtype=np.uint8))
+        cur_y += gap
+
+    strip = np.vstack(strip_parts)
+    strip_words = _ocr_from_gray(strip)
+    results: list[str] = []
+    for ys, ye in y_ranges:
+        cell_words = [w for w in strip_words if ys - 5 <= (w.y + w.h / 2.0) <= ye + 5]
+        cell_rows = group_words_into_rows(cell_words)
+        text = " ".join(" ".join(w.text for w in cr) for cr in cell_rows).strip()
+        results.append(text)
+    return results
+
+
+def _merge_buckets(target: dict[str, str], incoming: dict[str, str]) -> None:
+    for col, val in incoming.items():
+        if col == "ten":
+            continue
+        cleaned = val.strip()
+        if not cleaned:
+            continue
+        if not target.get(col, "").strip():
+            target[col] = cleaned
+        else:
+            target[col] = f"{target[col]} {cleaned}".strip()
+
+
 def _extract_rows_with_bounds(
     data_rows: list[list[OcrWord]],
     bounds: dict[str, tuple[float, float]],
+    image_path: Path | None,
+    gray_shape: tuple[int, int] | None,
 ) -> tuple[list[VisionExtractedItem], float]:
     items: list[VisionExtractedItem] = []
-    pending_name_prefix = ""
-    pending_orphan_buckets: dict[str, str] | None = None
     invoice_total = 0.0
+    in_footer = False
+    word_heights = sorted(w.h for r in data_rows for w in r)
+    median_word_h = word_heights[len(word_heights) // 2] if word_heights else 36.0
+    same_item_gap = max(48.0, median_word_h * 1.45)
 
-    def _emit_row(full_name: str, buckets: dict[str, str]) -> None:
-        sl_val = _parse_money_token(buckets.get("sl", "")) or 0.0
-        gia_val = _parse_money_token(buckets.get("gia", "")) or 0.0
-        truoc_thue_val = _parse_money_token(buckets.get("truoc_thue", "")) or 0.0
-        vat_val = _parse_money_token(buckets.get("vat", "")) or 0.0
-        tien_thue_val = _parse_money_token(buckets.get("tien_thue", "")) or 0.0
-        tien_val = _parse_money_token(buckets.get("tien", "")) or 0.0
+    groups: list[_GroupedItemBand] = []
+
+    for row in data_rows:
+        line_text = " ".join(w.text for w in row).strip()
+        line_norm = normalize_fuzzy_key(line_text)
+        if _is_header_or_column_index_row(row, line_norm):
+            continue
+        if _is_summary_row(line_norm, line_text):
+            in_footer = True
+            collapsed_line = re.sub(r"(?<=\d)(?:[.,-]\s*|\s+)(\d{3})\b", r".\1", line_text)
+            nums = re.findall(r"[\d.,]{4,}", collapsed_line)
+            if nums and "vat amount" not in line_norm and "thue gtgt" not in line_norm and "truoc thue" not in line_norm:
+                tot = _parse_money_token(nums[-1])
+                if tot is not None and tot > invoice_total:
+                    invoice_total = tot
+            continue
+        if in_footer:
+            continue
+
+        buckets = _bucket_row_words(row, bounds)
+        ten_part = buckets.get("ten", "").strip()
+        if re.fullmatch(r"(?:1\s+)?2(?:\s+3)?(?:\s+4)?", ten_part):
+            ten_part = ""
+
+        stt_raw = buckets.get("stt", "").strip()
+        has_stt = bool(re.fullmatch(r"\d{1,3}", stt_raw))
+        has_nums = _has_numeric_data(buckets)
+        # Skip stray total-only rows (e.g., OCR dropped 'Tổng tiền trước thuế' label leaving only '976.452')
+        if not ten_part and not has_stt and not buckets.get("lo", "").strip() and not buckets.get("sl", "").strip():
+            continue
+
+        y_min = min(w.y for w in row)
+        y_max = max(w.y + w.h for w in row)
+        y_center = (y_min + y_max) / 2.0
+
+        start_new = False
+        if not groups:
+            start_new = True
+        else:
+            prev = groups[-1]
+            dy = y_center - prev.last_y_center
+            if has_stt and prev.has_stt:
+                start_new = True
+            elif has_nums and prev.has_nums:
+                start_new = True
+            elif dy <= same_item_gap:
+                start_new = False
+            elif not prev.has_nums and has_nums and not has_stt:
+                start_new = False
+            else:
+                start_new = True
+
+        if start_new:
+            merged_buckets = {k: v for k, v in buckets.items() if k != "ten"}
+            groups.append(
+                _GroupedItemBand(
+                    y_min=y_min,
+                    y_max=y_max,
+                    last_y_center=y_center,
+                    has_stt=has_stt,
+                    has_nums=has_nums,
+                    ten_parts=[ten_part] if ten_part else [],
+                    merged_buckets=merged_buckets,
+                )
+            )
+        else:
+            prev = groups[-1]
+            prev.y_min = min(prev.y_min, y_min)
+            prev.y_max = max(prev.y_max, y_max)
+            prev.last_y_center = y_center
+            prev.has_stt = prev.has_stt or has_stt
+            prev.has_nums = prev.has_nums or has_nums
+            if ten_part:
+                prev.ten_parts.append(ten_part)
+            _merge_buckets(prev.merged_buckets, buckets)
+
+    valid_groups = [g for g in groups if g.has_nums and (g.ten_parts or g.has_stt)]
+    cell_texts: list[str] = ["" for _ in valid_groups]
+    if image_path is not None and gray_shape is not None and "ten" in bounds and valid_groups:
+        cell_texts = _ocr_product_name_cells(
+            image_path=image_path,
+            bands=valid_groups,
+            ten_bounds=bounds["ten"],
+            gray_shape=gray_shape,
+            median_word_h=median_word_h,
+        )
+
+    for group, cell_ten in zip(valid_groups, cell_texts):
+        full_page_ten = " ".join(group.ten_parts).strip()
+        chosen_ten = _reconcile_product_name_ocr(full_page_ten, cell_ten)
+
+        sl_val = _parse_money_token(group.merged_buckets.get("sl", "")) or 0.0
+        gia_val = _parse_money_token(group.merged_buckets.get("gia", "")) or 0.0
+        truoc_thue_val = _parse_money_token(group.merged_buckets.get("truoc_thue", "")) or 0.0
+        vat_val = _parse_money_token(group.merged_buckets.get("vat", "")) or 0.0
+        tien_thue_val = _parse_money_token(group.merged_buckets.get("tien_thue", "")) or 0.0
+        tien_val = _parse_money_token(group.merged_buckets.get("tien", "")) or 0.0
 
         sl_val, gia_val, truoc_thue_val, vat_val, tien_thue_val, tien_val = _repair_invoice_row_numbers(
             sl_val=sl_val,
@@ -667,10 +972,10 @@ def _extract_rows_with_bounds(
 
         items.append(
             _build_local_extracted_item(
-                ten_hang=full_name,
-                so_lo=buckets.get("lo", ""),
-                han_dung=buckets.get("hd", ""),
-                don_vi=buckets.get("dvt", ""),
+                ten_hang=chosen_ten,
+                so_lo=group.merged_buckets.get("lo", ""),
+                han_dung=group.merged_buckets.get("hd", ""),
+                don_vi=group.merged_buckets.get("dvt", ""),
                 so_luong=sl_val,
                 don_gia=gia_val,
                 truoc_thue=truoc_thue_val,
@@ -679,45 +984,6 @@ def _extract_rows_with_bounds(
                 thanh_tien=tien_val,
             )
         )
-
-    for row in data_rows:
-        line_text = " ".join(w.text for w in row).strip()
-        line_norm = normalize_fuzzy_key(line_text)
-        if _is_header_or_column_index_row(row, line_norm):
-            continue
-        if _is_summary_row(line_norm):
-            collapsed_line = re.sub(r"(?<=\d)(?:[.,-]\s*|\s+)(\d{3})\b", r".\1", line_text)
-            nums = re.findall(r"[\d.,]{4,}", collapsed_line)
-            if nums:
-                tot = _parse_money_token(nums[-1])
-                if tot is not None:
-                    invoice_total = tot
-            continue
-
-        buckets = _bucket_row_words(row, bounds)
-        ten_part = buckets.get("ten", "").strip()
-        if re.fullmatch(r"(?:1\s+)?2(?:\s+3)?(?:\s+4)?", ten_part):
-            ten_part = ""
-        has_nums = _has_numeric_data(buckets)
-
-        if not has_nums:
-            if ten_part and not re.search(r"(cong|tong|ky ten|giam doc)", line_norm):
-                if pending_orphan_buckets is not None:
-                    _emit_row(ten_part, pending_orphan_buckets)
-                    pending_orphan_buckets = None
-                else:
-                    pending_name_prefix = f"{pending_name_prefix} {ten_part}".strip()
-            continue
-
-        full_name = f"{pending_name_prefix} {ten_part}".strip()
-        pending_name_prefix = ""
-        if not full_name:
-            # Tilted invoices often put the numeric cells slightly higher than the product name row below.
-            pending_orphan_buckets = buckets
-            continue
-
-        pending_orphan_buckets = None
-        _emit_row(full_name, buckets)
 
     return items, invoice_total
 
@@ -821,14 +1087,19 @@ def extract_invoice_with_local_ocr(image_path: Path) -> tuple[VisionInvoiceExtra
 
     items: list[VisionExtractedItem] = []
     if bounds:
-        items, invoice_total = _extract_rows_with_bounds(rows[data_start_idx:], bounds)
+        items, invoice_total = _extract_rows_with_bounds(
+            data_rows=rows[data_start_idx:],
+            bounds=bounds,
+            image_path=image_path,
+            gray_shape=(int(gray_img.shape[0]), int(gray_img.shape[1])),
+        )
     else:
         for row in rows:
             line_text = " ".join(w.text for w in row).strip()
             line_norm = normalize_fuzzy_key(line_text)
             if _is_header_or_column_index_row(row, line_norm):
                 continue
-            if _is_summary_row(line_norm):
+            if _is_summary_row(line_norm, line_text):
                 collapsed_line = re.sub(r"(?<=\d)(?:[.,-]\s*|\s+)(\d{3})\b", r".\1", line_text)
                 nums = re.findall(r"[\d.,]{4,}", collapsed_line)
                 if nums:

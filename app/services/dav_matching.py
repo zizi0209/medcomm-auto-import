@@ -9,6 +9,7 @@ NOISE_TOKENS: frozenset[str] = frozenset(
     {
         "vno",
         "wico",
+        "w30",
         "vi",
         "vien",
         "hop",
@@ -25,10 +26,44 @@ NOISE_TOKENS: frozenset[str] = frozenset(
         "mem",
         "bao",
         "phim",
+        "tan",
         "xit",
         "nm",
         "roi",
+        "nho",
+        "mat",
+        "mui",
+        "tai",
+        "boi",
+        "uong",
+        "small",
+        "medium",
+        "large",
         "size",
+        "thuoc",
+        "dung",
+        "dich",
+        "duoc",
+        "pham",
+        "merck",
+        "dhg",
+        "mekophar",
+        "domesco",
+        "hdvn",
+        "htay",
+        "usar",
+        "vphuc",
+        "vthuc",
+        "bnguyen",
+        "dpha",
+        "dtha",
+        "otha",
+        "vglover",
+        "vglove",
+        "xn150",
+        "xniso",
+        "ngoc",
+        "lien",
         "v",
         "h",
         "c",
@@ -99,17 +134,34 @@ def canonicalize_pharma_stem(text: str) -> str:
 
 
 def extract_meaningful_tokens(text: str) -> list[str]:
-    """Return non-noise normalized tokens suitable for drug name matching."""
+    """Return non-noise normalized drug name tokens suitable for catalog matching."""
     norm = normalize_fuzzy_key(text)
     tokens: list[str] = []
     for tok in norm.split():
         if len(tok) < 2:
+            continue
+        if tok.isdigit():
+            continue
+        if re.fullmatch(r"\d+(?:mg|mcg|ug|iu|ui|ml|g)", tok):
             continue
         if tok in NOISE_TOKENS:
             continue
         if tok not in tokens:
             tokens.append(tok)
     return tokens
+
+
+def _token_matches_text(tok: str, text_norm: str) -> tuple[bool, bool]:
+    """Return (is_exact_word_match, is_word_prefix_match) without mid-word substring collisions."""
+    if not tok or not text_norm:
+        return False, False
+    exact = re.search(rf"(?:^|\s){re.escape(tok)}(?:\s|$)", text_norm) is not None
+    if exact:
+        return True, True
+    if len(tok) >= 4:
+        prefix = re.search(rf"(?:^|\s){re.escape(tok)}", text_norm) is not None
+        return False, prefix
+    return False, False
 
 
 def extract_strength_tokens(text: str) -> list[str]:
@@ -200,9 +252,11 @@ def score_dav_candidate(
     """Compute a deterministic relevance score for matching an invoice line to a DAV entry."""
     score = 0
     clean_sdk = so_dang_ky.strip().upper()
+    sdk_matched = False
     if clean_sdk:
         if entry.so_dang_ky.strip().upper() == clean_sdk or entry.so_dang_ky_cu.strip().upper() == clean_sdk:
             score += 500
+            sdk_matched = True
 
     entry_mfg_norm = normalize_fuzzy_key(entry.hang_san_xuat)
     mfg_keywords = extract_manufacturer_keywords(manufacturer)
@@ -214,12 +268,17 @@ def score_dav_candidate(
     entry_name_stem = canonicalize_pharma_stem(entry.ten_thuoc)
     item_active_stem = canonicalize_pharma_stem(active_ingredient)
 
+    matched_active = 0
     if item_active_stem:
         active_tokens = [tok for tok in item_active_stem.split() if len(tok) >= 3]
         if active_tokens:
-            matched_active = sum(
-                1 for tok in active_tokens if tok in entry_active_stem or tok in entry_name_stem
-            )
+            for tok in active_tokens:
+                _, active_hit = _token_matches_text(tok, entry_active_stem)
+                _, name_hit = _token_matches_text(tok, entry_name_stem)
+                if active_hit or name_hit:
+                    matched_active += 1
+            if not sdk_matched and matched_active == 0:
+                return -200
             if matched_active == len(active_tokens):
                 score += 45
             elif matched_active > 0:
@@ -239,14 +298,24 @@ def score_dav_candidate(
             score -= 60
 
     item_tokens = extract_meaningful_tokens(product_name)
+    matched_name_tokens = 0
     if item_tokens:
         item_name_norm = normalize_fuzzy_key(product_name)
         if entry.ten_thuoc_norm == item_name_norm:
             score += 100
         for tok in item_tokens:
             tok_stem = canonicalize_pharma_stem(tok)
-            if tok in entry.ten_thuoc_norm or (tok_stem and tok_stem in entry_name_stem):
-                score += 20
+            exact_hit, prefix_hit = _token_matches_text(tok, entry.ten_thuoc_norm)
+            _, stem_hit = _token_matches_text(tok_stem, entry_name_stem) if tok_stem else (False, False)
+            if exact_hit:
+                score += 40
+                matched_name_tokens += 1
+            elif prefix_hit or stem_hit:
+                score += 25
+                matched_name_tokens += 1
+
+    if not sdk_matched and matched_active == 0 and matched_name_tokens == 0:
+        return -100
 
     if is_raw_material_entry(entry):
         score -= 80

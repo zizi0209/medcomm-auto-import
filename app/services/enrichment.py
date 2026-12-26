@@ -16,10 +16,12 @@ from app.models import (
 from app.services.dav_matching import pick_best_dav_candidate
 from app.services.dav_online import DavPublicConnector
 from app.services.invoice_inference import (
+    clean_ocr_invoice_product_text,
     extract_strength_from_active_ingredient,
     infer_medcomm_fields_from_invoice_name,
     infer_route_from_dosage_form,
     infer_smallest_unit_from_dosage_form,
+    sanitize_short_name,
 )
 from app.services.medcomm_rules import (
     DEFAULT_PRODUCT_GROUP,
@@ -81,21 +83,34 @@ def _build_tier3_medcomm(
     if category == "Dược phẩm" and not dosage:
         dosage = settings.default_dosage_rule
 
+    cleaned_invoice_name = clean_ocr_invoice_product_text(raw_item.ten_hang_hoa_don)
     inferred = infer_medcomm_fields_from_invoice_name(
-        invoice_name=raw_item.ten_hang_hoa_don.strip(),
+        invoice_name=cleaned_invoice_name,
         invoice_unit=invoice_unit_canon,
         default_dosage_rule=settings.default_dosage_rule,
     )
     if category == "Dược phẩm" and inferred.loai_hang == "Vật tư y tế":
         category = "Vật tư y tế"
 
+    raw_std = raw_item.ten_san_pham_chuan.strip()
+    raw_inv = raw_item.ten_hang_hoa_don.strip()
+    if not raw_std or normalize_fuzzy_key(raw_std) == normalize_fuzzy_key(raw_inv):
+        ten_san_pham = inferred.ten_san_pham_chuan or cleaned_invoice_name or raw_inv
+    else:
+        ten_san_pham = raw_std
+
+    ten_viet_tat = sanitize_short_name(
+        raw_item.ten_viet_tat.strip() or inferred.ten_viet_tat,
+        ten_san_pham,
+    )
+
     return MedcommExportRow(
         loai_hang=category,
         ma_duoc_quoc_gia="",
         ma_san_pham="",
         ma_barcode="",
-        ten_san_pham=raw_item.ten_san_pham_chuan.strip() or raw_item.ten_hang_hoa_don.strip(),
-        ten_viet_tat=raw_item.ten_viet_tat.strip() or inferred.ten_viet_tat,
+        ten_san_pham=ten_san_pham,
+        ten_viet_tat=ten_viet_tat,
         so_dang_ky=raw_item.so_dang_ky_goi_y.strip(),
         ten_nhom_san_pham=DEFAULT_PRODUCT_GROUP,
         don_vi_tinh_nho_nhat=smallest_unit,
@@ -128,6 +143,7 @@ def _apply_dav_fields(base: MedcommExportRow, dav: DavCatalogEntry) -> MedcommEx
         updated.ma_duoc_quoc_gia = _clean_dav_text(dav.ma_duoc_quoc_gia)
     if dav.ten_thuoc.strip():
         updated.ten_san_pham = _clean_dav_text(dav.ten_thuoc)
+        updated.ten_viet_tat = sanitize_short_name(updated.ten_viet_tat, updated.ten_san_pham)
     if dav.hoat_chat.strip():
         updated.hoat_chat_chinh = _clean_dav_text(dav.hoat_chat)
     if dav.ham_luong.strip():
@@ -213,15 +229,17 @@ def enrich_extracted_invoice(
             ):
                 units_per_inv = cached.units_per_invoice_unit
         else:
-            # Tier 2: Official DAV / Medcomm local catalog lookup
-            dav_match = db.find_best_dav_match(
-                conn=conn,
-                so_dang_ky=medcomm.so_dang_ky,
-                product_name=medcomm.ten_san_pham or invoice_name,
-                active_ingredient=medcomm.hoat_chat_chinh,
-                strength=medcomm.ham_luong_nong_do,
-                manufacturer=medcomm.hang_san_xuat,
-            )
+            # Tier 2: Official DAV / Medcomm local catalog lookup (drugs only)
+            dav_match = None
+            if medcomm.loai_hang == "Dược phẩm":
+                dav_match = db.find_best_dav_match(
+                    conn=conn,
+                    so_dang_ky=medcomm.so_dang_ky,
+                    product_name=medcomm.ten_san_pham or invoice_name,
+                    active_ingredient=medcomm.hoat_chat_chinh,
+                    strength=medcomm.ham_luong_nong_do,
+                    manufacturer=medcomm.hang_san_xuat,
+                )
             if dav_match is not None:
                 match_tier = "tier2_dav"
                 medcomm = _apply_dav_fields(medcomm, dav_match)
@@ -523,7 +541,7 @@ def enrich_invoice_items_with_online_dav(
                 active_ingredient=item.medcomm.hoat_chat_chinh,
                 strength=item.medcomm.ham_luong_nong_do,
                 manufacturer=item.medcomm.hang_san_xuat,
-                min_score=40,
+                min_score=55,
             )
             if best is not None:
                 updated_items.append(_apply_dav_and_reprice(item, best, rounding_step))

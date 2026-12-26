@@ -515,3 +515,215 @@ def test_keyless_online_dav_sync_export_and_enrich(tmp_path: Path) -> None:
     assert clear_dav.json()["deleted_count"] >= 1
     meta_after = client.get("/api/meta").json()
     assert meta_after["stats"]["dav_catalog_count"] == 0
+
+
+def test_product_name_short_name_and_strict_dav_matching(tmp_path: Path) -> None:
+    from app.models import DavCatalogEntry
+    from app.services.invoice_inference import (
+        clean_ocr_invoice_product_text,
+        infer_medcomm_fields_from_invoice_name,
+    )
+
+    workspace = _setup_workspace(tmp_path)
+    app = create_app(workspace)
+    conn = app.state.db_conn
+    settings = db.get_settings(conn)
+
+    # Seed DAV entries that previously caused false matches (Gasmezol, Nigaz 500, Gacopen 300, Suritil 5mg, Uramin)
+    decoy_entries = [
+        DavCatalogEntry(
+            id=0,
+            so_dang_ky="893110102525",
+            so_dang_ky_cu="",
+            ma_duoc_quoc_gia="",
+            ten_thuoc="Gasmezol",
+            ten_thuoc_norm="gasmezol",
+            hoat_chat="Esomeprazol (dưới dạng hạt Esomeprazol magnesi bao tan trong ruột 22,5% w/w)",
+            ham_luong="40mg",
+            dang_bao_che="Viên nang cứng",
+            quy_cach_dong_goi="Hộp 3 vỉ x 10 viên",
+            hang_san_xuat="Công ty TNHH Traphaco Hưng Yên",
+            nuoc_san_xuat="Việt Nam",
+            don_vi_tinh="Viên",
+            gia_ke_khai=None,
+            source_file="test",
+            updated_at="2026-12-26T00:00:00+00:00",
+        ),
+        DavCatalogEntry(
+            id=0,
+            so_dang_ky="893110270423",
+            so_dang_ky_cu="",
+            ma_duoc_quoc_gia="",
+            ten_thuoc="Nigaz 500",
+            ten_thuoc_norm="nigaz 500",
+            hoat_chat="Nabumeton",
+            ham_luong="500mg",
+            dang_bao_che="Viên nén bao phim",
+            quy_cach_dong_goi="Hộp 10 vỉ x 10 viên",
+            hang_san_xuat="Công Ty Cổ Phần Dược Hậu Giang",
+            nuoc_san_xuat="Việt Nam",
+            don_vi_tinh="Viên",
+            gia_ke_khai=None,
+            source_file="test",
+            updated_at="2026-12-26T00:00:00+00:00",
+        ),
+        DavCatalogEntry(
+            id=0,
+            so_dang_ky="893110211823",
+            so_dang_ky_cu="",
+            ma_duoc_quoc_gia="",
+            ten_thuoc="Gacopen 300",
+            ten_thuoc_norm="gacopen 300",
+            hoat_chat="Gabapentin 300mg",
+            ham_luong="300mg",
+            dang_bao_che="Viên nang cứng",
+            quy_cach_dong_goi="Hộp 3 vỉ x 10 viên",
+            hang_san_xuat="Công ty cổ phần dược Hậu Giang",
+            nuoc_san_xuat="Việt Nam",
+            don_vi_tinh="Viên",
+            gia_ke_khai=None,
+            source_file="test",
+            updated_at="2026-12-26T00:00:00+00:00",
+        ),
+        DavCatalogEntry(
+            id=0,
+            so_dang_ky="893110246900",
+            so_dang_ky_cu="",
+            ma_duoc_quoc_gia="",
+            ten_thuoc="Suritil 5mg",
+            ten_thuoc_norm="suritil 5mg",
+            hoat_chat="Ramipril",
+            ham_luong="5mg",
+            dang_bao_che="Viên nén",
+            quy_cach_dong_goi="Hộp 3 vỉ x 10 viên",
+            hang_san_xuat="Công ty cổ phần xuất nhập khẩu y tế Domesco",
+            nuoc_san_xuat="Việt Nam",
+            don_vi_tinh="Viên",
+            gia_ke_khai=None,
+            source_file="test",
+            updated_at="2026-12-26T00:00:00+00:00",
+        ),
+        DavCatalogEntry(
+            id=0,
+            so_dang_ky="VN-11740-11",
+            so_dang_ky_cu="",
+            ma_duoc_quoc_gia="",
+            ten_thuoc="Uramin Soln. 250ml; 500ml",
+            ten_thuoc_norm="uramin soln 250ml 500ml",
+            hoat_chat="Hỗn hợp amino acid",
+            ham_luong="--",
+            dang_bao_che="Dung dịch tiêm truyền",
+            quy_cach_dong_goi="Chai thuỷ tinh 500ml hoặc 250ml",
+            hang_san_xuat="Boryung Pharmaceutical Co., Ltd.",
+            nuoc_san_xuat="Hàn Quốc",
+            don_vi_tinh="Chai",
+            gia_ke_khai=None,
+            source_file="test",
+            updated_at="2026-12-26T00:00:00+00:00",
+        ),
+        DavCatalogEntry(
+            id=0,
+            so_dang_ky="893100928124",
+            so_dang_ky_cu="",
+            ma_duoc_quoc_gia="",
+            ten_thuoc="Dung dịch Milian",
+            ten_thuoc_norm="dung dich milian",
+            hoat_chat="Mỗi 10ml chứa: Xanh methylen 200mg; Tím tinh thể 25mg",
+            ham_luong="",
+            dang_bao_che="Dung dịch dùng ngoài",
+            quy_cach_dong_goi="Hộp 1 lọ x 20ml",
+            hang_san_xuat="Công ty cổ phần Hóa Dược Việt Nam",
+            nuoc_san_xuat="Việt Nam",
+            don_vi_tinh="Lọ",
+            gia_ke_khai=None,
+            source_file="test",
+            updated_at="2026-12-26T00:00:00+00:00",
+        ),
+    ]
+    db.upsert_dav_catalog_entries(conn, decoy_entries)
+
+    assert clean_ocr_invoice_product_text("AMOX.SOO vno WI CO (MEKOPHAR)") == "AMOX 500 V/10 H/100 (MEKOPHAR)"
+    assert clean_ocr_invoice_product_text("MILIAN GQCLIÉN)") == "MILIAN (NGỌC LIÊN)"
+    assert clean_ocr_invoice_product_text("NM TOBCOL DEX C/5ML 0/2)") == "NM TOBCOL DEX C/5ML (3/2)"
+
+    amox_meta = infer_medcomm_fields_from_invoice_name("AMOX.SOO vno WI CO (MEKOPHAR)", "Hộp", "HDSD")
+    assert amox_meta.ten_san_pham_chuan == "Amoxicillin 500mg"
+    assert amox_meta.ten_viet_tat == "Amox 500"
+
+    def _make_item(raw_name: str, unit: str, qty: float, price: float) -> VisionExtractedItem:
+        cleaned = clean_ocr_invoice_product_text(raw_name)
+        meta = infer_medcomm_fields_from_invoice_name(cleaned, unit, "HDSD")
+        return VisionExtractedItem(
+            ten_hang_hoa_don=cleaned,
+            so_lo="L01",
+            han_dung="12/2028",
+            don_vi_hoa_don=unit,
+            so_luong=qty,
+            don_gia=price,
+            vat_percent=0.0,
+            thanh_tien_sau_vat=qty * price,
+            loai_hang=meta.loai_hang,
+            ten_san_pham_chuan=meta.ten_san_pham_chuan,
+            ten_viet_tat=meta.ten_viet_tat,
+            so_dang_ky_goi_y="",
+            don_vi_tinh_nho_nhat="Cái" if meta.loai_hang == "Vật tư y tế" else "Viên",
+            so_luong_dvt_nho_nhat_trong_1_dvt_hd=1.0,
+            don_vi_chuyen_doi=unit if unit != "Viên" else "",
+            so_luong_chuyen_doi="",
+            nuoc_san_xuat=meta.nuoc_san_xuat,
+            hang_san_xuat=meta.hang_san_xuat,
+            lieu_dung=meta.lieu_dung,
+            hoat_chat_chinh=meta.hoat_chat_chinh,
+            ham_luong=meta.ham_luong_nong_do,
+            duong_dung=meta.duong_dung,
+            dang_dong_goi=meta.dang_dong_goi,
+            dang_bao_che=meta.dang_bao_che,
+        )
+
+    extraction = VisionInvoiceExtraction(
+        supplier_name="Dược phẩm Mỹ Anh",
+        invoice_number="HD-TEST-02",
+        invoice_date="26/12/2026",
+        invoice_total_after_vat=500000.0,
+        items=[
+            _make_item("W30 (MERCK) tan", "Hộp", 1.0, 100000.0),
+            _make_item("GANG TAY ROI H/50 (SIZE S VGLOVER)", "Hộp", 1.0, 100000.0),
+            _make_item("GAC SMALL (DTHA)", "Bịch", 1.0, 50000.0),
+            _make_item("PREDNISOLON SMG V/10 (DOMESCO)", "Vỉ", 1.0, 50000.0),
+            _make_item("CON 90 XIT C/500ML (V.PHUC)", "Chai", 1.0, 100000.0),
+            _make_item("MILIAN GQCLIÉN)", "Chai", 1.0, 100000.0),
+        ],
+    )
+    enriched, _, _ = enrich_extracted_invoice(conn, extraction, settings)
+
+    # 1. Garbled 'W30 (MERCK) tan' must NOT falsely match Gasmezol or leak 'W30 (MERCK) tan' into ten_viet_tat
+    assert enriched[0].match_tier == "tier3_ai"
+    assert enriched[0].medcomm.ten_san_pham != "Gasmezol"
+    assert enriched[0].medcomm.ten_viet_tat == ""
+
+    # 2. Medical supplies must NEVER match DAV drugs (Nigaz 500 / Gacopen 300)
+    assert enriched[1].medcomm.loai_hang == "Vật tư y tế"
+    assert enriched[1].match_tier == "tier3_ai"
+    assert enriched[1].medcomm.ten_san_pham == "Găng tay rời (Size S)"
+    assert enriched[1].medcomm.ten_viet_tat == ""
+
+    assert enriched[2].medcomm.loai_hang == "Vật tư y tế"
+    assert enriched[2].match_tier == "tier3_ai"
+    assert enriched[2].medcomm.ten_san_pham == "Gạc y tế Small"
+    assert enriched[2].medcomm.ten_viet_tat == ""
+
+    # 3. Prednisolon 5mg (Domesco) must NOT match Suritil (Ramipril)
+    assert enriched[3].match_tier == "tier3_ai"
+    assert enriched[3].medcomm.ten_san_pham == "Prednisolon 5mg"
+    assert enriched[3].medcomm.ten_viet_tat == ""
+
+    # 4. Con 90 xit must NOT match Uramin Soln.
+    assert enriched[4].match_tier == "tier3_ai"
+    assert enriched[4].medcomm.ten_san_pham == "Cồn 90° xịt"
+    assert enriched[4].medcomm.ten_viet_tat == ""
+
+    # 5. Milian (Ngọc Liên) SHOULD match Dung dịch Milian cleanly with empty short name
+    assert enriched[5].match_tier == "tier2_dav"
+    assert enriched[5].medcomm.ten_san_pham == "Dung dịch Milian"
+    assert enriched[5].medcomm.so_dang_ky == "893100928124"
+    assert enriched[5].medcomm.ten_viet_tat == ""
