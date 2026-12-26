@@ -1,6 +1,7 @@
 """FastAPI application entrypoint and REST API routes for MedcommAutoImport."""
 
 from io import BytesIO
+import logging
 from pathlib import Path
 import sqlite3
 import uuid
@@ -122,10 +123,26 @@ def _process_stored_image(
     )
 
 
+def _configure_file_logger(data_dir: Path) -> logging.Logger:
+    logger = logging.getLogger("medcomm.api")
+    logger.setLevel(logging.INFO)
+    log_path = (data_dir / "server.log").resolve()
+    has_target_handler = any(
+        isinstance(h, logging.FileHandler) and Path(h.baseFilename).resolve() == log_path
+        for h in logger.handlers
+    )
+    if not has_target_handler:
+        handler = logging.FileHandler(log_path, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+    return logger
+
+
 def create_app(base_dir: Path) -> FastAPI:
     """Construct and configure the FastAPI application rooted at base_dir."""
     paths = resolve_app_paths(base_dir)
     ensure_runtime_directories(paths)
+    logger = _configure_file_logger(paths.data_dir)
     conn = db.open_db_connection(paths.db_path)
     db.init_database(conn)
 
@@ -329,7 +346,23 @@ def create_app(base_dir: Path) -> FastAPI:
                     dav_connector=dav_connector,
                 )
             except (RuntimeError, DavLookupError) as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+                logger.exception("Scan upstream/OCR failure on '%s'", filename)
+                saved_path = paths.uploads_dir / stored_name
+                if saved_path.exists():
+                    saved_path.unlink()
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Không đọc được ảnh '{filename}': {exc}",
+                ) from exc
+            except Exception as exc:
+                logger.exception("Unexpected error scanning '%s'", filename)
+                saved_path = paths.uploads_dir / stored_name
+                if saved_path.exists():
+                    saved_path.unlink()
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Lỗi xử lý ảnh '{filename}' ({type(exc).__name__}): {exc}",
+                ) from exc
             invoices.append(record)
 
         return BatchUploadResponse(batch_id=batch_id, invoices=invoices)
@@ -414,7 +447,14 @@ def create_app(base_dir: Path) -> FastAPI:
                 dav_connector=dav_connector,
             )
         except (RuntimeError, DavLookupError) as exc:
+            logger.exception("Rescan upstream/OCR failure on invoice id=%s", invoice_id)
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error rescanning invoice id=%s", invoice_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Lỗi đọc lại hóa đơn ({type(exc).__name__}): {exc}",
+            ) from exc
 
     @application.post("/api/invoices/{invoice_id}/enrich-dav", response_model=DavEnrichResponse)
     def enrich_invoice_from_dav(invoice_id: int) -> DavEnrichResponse:
@@ -449,7 +489,12 @@ def create_app(base_dir: Path) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         settings = db.get_settings(conn)
-        updated = recalculate_item_from_edit(existing, payload, settings.price_rounding_step)
+        updated = recalculate_item_from_edit(
+            existing,
+            payload,
+            settings.price_rounding_step,
+            settings.registration_price_source,
+        )
         return db.update_invoice_item_record(conn, updated)
 
     @application.post("/api/invoices/{invoice_id}/items", response_model=InvoiceRecord)

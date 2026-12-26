@@ -86,15 +86,62 @@ async function loadKeys() {
   renderKeysTable(keys);
 }
 
+function updateSettingsPreview() {
+  const profit = Number($("set-profit").value);
+  const step = Math.max(1, parseInt($("set-rounding").value, 10) || 500);
+  const regSource = $("set-reg-price-source").value || "invoice_unit_price";
+  const dosage = $("set-dosage").value.trim();
+
+  document.querySelectorAll(".preset-chip").forEach((btn) => {
+    const targetId = btn.dataset.presetTarget;
+    const val = btn.dataset.presetVal;
+    const cur = $(targetId) ? String($(targetId).value).trim() : "";
+    const isMatch =
+      targetId === "set-dosage" ? cur === val : Number.isFinite(Number(cur)) && Number(cur) === Number(val);
+    btn.classList.toggle("active", isMatch);
+  });
+
+  const regLine = $("formula-reg-price-line");
+  if (regSource === "invoice_unit_price") {
+    regLine.innerHTML = "<strong>Giá đăng ký</strong> = Cột Đơn giá (Unit price) trên hóa đơn";
+  } else if (regSource === "cost_per_unit") {
+    regLine.innerHTML = "<strong>Giá đăng ký</strong> = Giá vốn 1 ĐVT nhỏ nhất (đã chia quy đổi + VAT)";
+  } else {
+    regLine.innerHTML = "<strong>Giá đăng ký</strong> = Giá kê khai trong danh mục Bộ Y tế (không có để 0)";
+  }
+
+  // Realistic worked example: 1 box (100 pills), unit_price = 65,714, VAT 5% -> line_total = 69,000
+  const exUnitPrice = 65714;
+  const exCost = 690;
+  const safeProfit = Number.isFinite(profit) && profit >= 0 ? profit : 0;
+  const rawSale = exCost * (1 + safeProfit / 100);
+  const roundedSale = Math.max(step, Math.floor((rawSale + step / 2) / step) * step);
+  const exRegPrice =
+    regSource === "invoice_unit_price" ? exUnitPrice : regSource === "cost_per_unit" ? exCost : 0;
+
+  $("pricing-preview-box").innerHTML = `
+    <div><strong>Ví dụ tính thử:</strong> Nhập 1 Hộp (100 viên), Đơn giá <code>65.714 đ</code>, VAT <code>5%</code> (Thành tiền <code>69.000 đ</code>):</div>
+    <div>
+      &bull; Giá vốn 1 viên: <strong>${formatMoney(exCost)} đ</strong>
+      &nbsp;|&nbsp; Giá đăng ký: <strong>${formatMoney(exRegPrice)} đ</strong>
+      &nbsp;|&nbsp; Giá bán (*) gợi ý: <strong>${formatMoney(roundedSale)} đ/viên</strong>
+      &nbsp;|&nbsp; Đơn giá quy đổi (Vỉ 10 - Hộp 100): <strong>${formatMoney(roundedSale * 10)} - ${formatMoney(roundedSale * 100)} đ</strong>
+    </div>
+    ${dosage ? `<div>&bull; Liều dùng điền sẵn: <strong>${escapeHtml(dosage)}</strong></div>` : ""}
+  `;
+}
+
 async function loadSettings() {
   const res = await apiFetch("/api/settings");
   const s = await res.json();
   $("set-profit").value = s.default_profit_percent;
   $("set-rounding").value = s.price_rounding_step;
+  $("set-reg-price-source").value = s.registration_price_source || "invoice_unit_price";
   $("set-dosage").value = s.default_dosage_rule;
   $("set-gemini-model").value = s.gemini_model;
   $("set-groq-model").value = s.groq_model;
   $("set-openrouter-model").value = s.openrouter_model;
+  updateSettingsPreview();
 }
 
 function switchTab(tabName) {
@@ -1150,6 +1197,23 @@ function bindEvents() {
     }
   });
 
+  document.querySelectorAll(".preset-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = $(btn.dataset.presetTarget);
+      if (!target) return;
+      target.value = btn.dataset.presetVal;
+      updateSettingsPreview();
+    });
+  });
+
+  ["set-profit", "set-rounding", "set-reg-price-source", "set-dosage"].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("input", updateSettingsPreview);
+      el.addEventListener("change", updateSettingsPreview);
+    }
+  });
+
   $("form-settings").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1160,6 +1224,7 @@ function bindEvents() {
           default_profit_percent: parseFloat($("set-profit").value),
           price_rounding_step: parseInt($("set-rounding").value, 10),
           default_dosage_rule: $("set-dosage").value.trim(),
+          registration_price_source: $("set-reg-price-source").value,
           gemini_model: $("set-gemini-model").value.trim(),
           groq_model: $("set-groq-model").value.trim(),
           openrouter_model: $("set-openrouter-model").value.trim(),

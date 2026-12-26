@@ -16,6 +16,7 @@ from app.models import (
     MatchTier,
     MedcommExportRow,
     ProviderName,
+    RegistrationPriceSource,
     RowColor,
     SettingsData,
 )
@@ -37,6 +38,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "default_profit_percent": "25.0",
     "price_rounding_step": "500",
     "default_dosage_rule": "HDSD",
+    "registration_price_source": "invoice_unit_price",
     "gemini_model": "gemini-2.5-flash",
     "groq_model": "meta-llama/llama-4-scout-17b-16e-instruct",
     "openrouter_model": "google/gemini-2.0-flash-exp:free",
@@ -50,7 +52,7 @@ def utc_now_iso() -> str:
 
 def open_db_connection(db_path: Path) -> sqlite3.Connection:
     """Open a SQLite connection configured with row factory, foreign keys, and tuned WAL settings."""
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
@@ -266,10 +268,17 @@ def get_settings(conn: sqlite3.Connection) -> SettingsData:
     mapping: dict[str, str] = dict(DEFAULT_SETTINGS)
     for row in rows:
         mapping[str(row["key"])] = str(row["value"])
+    raw_source = mapping["registration_price_source"]
+    reg_source: RegistrationPriceSource = (
+        raw_source
+        if raw_source in ("invoice_unit_price", "cost_per_unit", "dav_or_zero")
+        else "invoice_unit_price"
+    )
     return SettingsData(
         default_profit_percent=float(mapping["default_profit_percent"]),
         price_rounding_step=int(mapping["price_rounding_step"]),
         default_dosage_rule=mapping["default_dosage_rule"],
+        registration_price_source=reg_source,
         gemini_model=mapping["gemini_model"],
         groq_model=mapping["groq_model"],
         openrouter_model=mapping["openrouter_model"],
@@ -282,6 +291,7 @@ def save_settings(conn: sqlite3.Connection, payload: SettingsData) -> SettingsDa
         ("default_profit_percent", str(payload.default_profit_percent)),
         ("price_rounding_step", str(payload.price_rounding_step)),
         ("default_dosage_rule", payload.default_dosage_rule.strip()),
+        ("registration_price_source", payload.registration_price_source),
         ("gemini_model", payload.gemini_model.strip()),
         ("groq_model", payload.groq_model.strip()),
         ("openrouter_model", payload.openrouter_model.strip()),

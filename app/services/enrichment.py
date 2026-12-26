@@ -8,6 +8,7 @@ from app.models import (
     InvoiceItemUpdateRequest,
     MatchTier,
     MedcommExportRow,
+    RegistrationPriceSource,
     RowColor,
     SettingsData,
     VisionExtractedItem,
@@ -39,6 +40,28 @@ from app.services.pricing import (
     compute_conversion_prices,
     infer_units_per_invoice_unit,
 )
+
+
+def resolve_registration_price(
+    source: RegistrationPriceSource,
+    unit_price: float,
+    cost_per_unit: float,
+    dav_price: float | None,
+) -> float:
+    """Resolve Medcomm 'Giá đăng ký' according to user-configured pricing source."""
+    if source == "invoice_unit_price":
+        if unit_price > 0:
+            return round(unit_price, 2)
+        return dav_price if dav_price is not None and dav_price >= 0 else 0.0
+    if source == "cost_per_unit":
+        if cost_per_unit > 0:
+            return round(cost_per_unit, 2)
+        if unit_price > 0:
+            return round(unit_price, 2)
+        return dav_price if dav_price is not None and dav_price >= 0 else 0.0
+    if dav_price is not None and dav_price >= 0:
+        return dav_price
+    return 0.0
 
 
 def compute_row_color(
@@ -267,8 +290,12 @@ def enrich_extracted_invoice(
                 profit_percent=settings.default_profit_percent,
                 rounding_step=settings.price_rounding_step,
             )
-        if medcomm.gia_dang_ky is None:
-            medcomm.gia_dang_ky = 0.0
+        medcomm.gia_dang_ky = resolve_registration_price(
+            source=settings.registration_price_source,
+            unit_price=raw_item.don_gia,
+            cost_per_unit=cost_per_unit,
+            dav_price=medcomm.gia_dang_ky,
+        )
         medcomm.ten_nhom_san_pham = canonicalize_product_group(medcomm.ten_nhom_san_pham)
         code_upper = medcomm.ma_san_pham.strip().upper()
         if not code_upper or code_upper in used_product_codes:
@@ -321,6 +348,7 @@ def recalculate_item_from_edit(
     existing: InvoiceItemRecord,
     patch: InvoiceItemUpdateRequest,
     rounding_step: int,
+    registration_price_source: RegistrationPriceSource,
 ) -> InvoiceItemRecord:
     """Recompute line audit, cost, suggested sale price, and validation after user edit."""
     computed_line_total, math_mismatch = audit_line_math(
@@ -353,6 +381,13 @@ def recalculate_item_from_edit(
             profit_percent=patch.profit_percent,
             rounding_step=rounding_step,
         )
+        if registration_price_source in ("invoice_unit_price", "cost_per_unit"):
+            medcomm.gia_dang_ky = resolve_registration_price(
+                source=registration_price_source,
+                unit_price=patch.unit_price,
+                cost_per_unit=cost_per_unit,
+                dav_price=medcomm.gia_dang_ky,
+            )
     medcomm.don_gia_quy_doi = compute_conversion_prices(
         base_sale_price=medcomm.gia_ban,
         conversion_quantities=medcomm.so_luong_chuyen_doi_tuong_duong,

@@ -791,12 +791,80 @@ kbd {
 }
 
 .form-stack input[type="text"],
-.form-stack input[type="number"] {
+.form-stack input[type="number"],
+.form-stack .form-select {
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
   font-size: 15px;
-  max-width: 340px;
+  max-width: 420px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.preset-chip {
+  background: var(--surface-soft);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.preset-chip:hover {
+  background: var(--medcomm-blue-light);
+  border-color: var(--medcomm-blue);
+  color: var(--medcomm-blue);
+}
+
+.preset-chip.active {
+  background: var(--medcomm-blue);
+  border-color: var(--medcomm-blue);
+  color: #ffffff;
+}
+
+.formula-box {
+  margin-top: 18px;
+  padding: 14px 16px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.formula-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--medcomm-blue);
+  margin-bottom: 8px;
+}
+
+.formula-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13.5px;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.formula-preview {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+  font-size: 13.5px;
+  color: var(--text-muted);
+  line-height: 1.55;
 }
 
 .form-stack input[type="file"] {

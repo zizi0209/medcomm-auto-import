@@ -19,21 +19,24 @@ def save_and_normalize_uploaded_image(
     try:
         with Image.open(BytesIO(raw_bytes)) as img:
             img.verify()
-    except (UnidentifiedImageError, OSError) as exc:
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         raise ValueError(
             f"File '{original_filename}' is not a supported image format: {exc}"
         ) from exc
 
-    with Image.open(BytesIO(raw_bytes)) as img:
-        upright = ImageOps.exif_transpose(img)
-        if upright.mode not in ("RGB", "L"):
-            upright = upright.convert("RGB")
-        elif upright.mode == "L":
-            upright = upright.convert("RGB")
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            upright = ImageOps.exif_transpose(img)
+            if upright.mode != "RGB":
+                upright = upright.convert("RGB")
 
-        stored_name = f"{uuid.uuid4().hex}.jpg"
-        target_path = uploads_dir / stored_name
-        upright.save(target_path, format="JPEG", quality=92)
+            stored_name = f"{uuid.uuid4().hex}.jpg"
+            target_path = uploads_dir / stored_name
+            upright.save(target_path, format="JPEG", quality=92)
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError(
+            f"File '{original_filename}' is corrupted or incomplete and cannot be decoded: {exc}"
+        ) from exc
     return stored_name
 
 

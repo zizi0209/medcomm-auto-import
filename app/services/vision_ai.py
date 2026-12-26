@@ -200,8 +200,10 @@ class GeminiVisionConnector:
                 is_invalid_key=False,
                 is_retryable_server=False,
             )
-        parts = candidates[0].get("content", {}).get("parts", [])
-        if not parts or "text" not in parts[0]:
+        first_cand = candidates[0] if isinstance(candidates[0], dict) else {}
+        content = first_cand.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict) or not parts[0].get("text"):
             raise VisionProviderError(
                 provider="gemini",
                 key_label=key_label,
@@ -308,7 +310,9 @@ class OpenAICompatibleVisionConnector:
                 is_invalid_key=False,
                 is_retryable_server=False,
             )
-        content = choices[0].get("message", {}).get("content", "")
+        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        message_obj = first_choice.get("message")
+        content = message_obj.get("content", "") if isinstance(message_obj, dict) else ""
         if not isinstance(content, str) or not content.strip():
             raise VisionProviderError(
                 provider=self.provider,

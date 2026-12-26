@@ -177,23 +177,64 @@
       <div class="page-container settings-layout">
         <div class="card">
           <h2>Cài Đặt Tính Giá &amp; Mặc Định</h2>
+          <p class="muted">
+            Tùy chỉnh nhanh cho quầy thuốc — áp dụng khi quét hóa đơn mới hoặc bấm <strong>Đọc lại</strong>.
+          </p>
           <form id="form-settings" class="form-stack">
             <label>
               <span>% Lãi mặc định khi gợi ý giá bán</span>
               <input type="number" id="set-profit" min="0" max="500" step="0.5" required />
+              <div class="preset-row" aria-label="Chọn nhanh % lãi">
+                <button type="button" class="preset-chip" data-preset-target="set-profit" data-preset-val="10">10%</button>
+                <button type="button" class="preset-chip" data-preset-target="set-profit" data-preset-val="15">15%</button>
+                <button type="button" class="preset-chip" data-preset-target="set-profit" data-preset-val="20">20%</button>
+                <button type="button" class="preset-chip" data-preset-target="set-profit" data-preset-val="25">25%</button>
+                <button type="button" class="preset-chip" data-preset-target="set-profit" data-preset-val="30">30%</button>
+                <button type="button" class="preset-chip" data-preset-target="set-profit" data-preset-val="40">40%</button>
+              </div>
             </label>
             <label>
               <span>Bước làm tròn giá bán (VNĐ)</span>
-              <input type="number" id="set-rounding" min="1" max="100000" step="100" required />
+              <input type="number" id="set-rounding" min="1" max="100000" step="1" required />
+              <div class="preset-row" aria-label="Chọn nhanh bước làm tròn">
+                <button type="button" class="preset-chip" data-preset-target="set-rounding" data-preset-val="100">100 đ</button>
+                <button type="button" class="preset-chip" data-preset-target="set-rounding" data-preset-val="500">500 đ (Khuyên dùng)</button>
+                <button type="button" class="preset-chip" data-preset-target="set-rounding" data-preset-val="1000">1.000 đ</button>
+                <button type="button" class="preset-chip" data-preset-target="set-rounding" data-preset-val="5000">5.000 đ</button>
+              </div>
+            </label>
+            <label>
+              <span>Cách điền cột &ldquo;Giá đăng ký&rdquo; khi đọc hóa đơn</span>
+              <select id="set-reg-price-source" class="form-select">
+                <option value="invoice_unit_price">Lấy theo cột Đơn giá (Unit price) trên hóa đơn</option>
+                <option value="cost_per_unit">Giá vốn 1 đơn vị nhỏ nhất (đã chia quy đổi + VAT)</option>
+                <option value="dav_or_zero">Chỉ lấy từ danh mục Bộ Y tế (không có để 0)</option>
+              </select>
             </label>
             <label>
               <span>Liều dùng mặc định</span>
               <input type="text" id="set-dosage" required />
+              <div class="preset-row" aria-label="Chọn nhanh liều dùng">
+                <button type="button" class="preset-chip" data-preset-target="set-dosage" data-preset-val="HDSD">HDSD</button>
+                <button type="button" class="preset-chip" data-preset-target="set-dosage" data-preset-val="Theo chỉ định bác sĩ">Theo chỉ định BS</button>
+                <button type="button" class="preset-chip" data-preset-target="set-dosage" data-preset-val="Ngày 2 lần, mỗi lần 1 viên">Ngày 2 lần x 1v</button>
+              </div>
             </label>
             <div>
               <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
             </div>
           </form>
+
+          <div class="formula-box">
+            <div class="formula-title">Công thức tính giá tự động</div>
+            <ul class="formula-list">
+              <li><strong>Giá vốn 1 ĐVT nhỏ nhất</strong> = Thành tiền sau VAT &divide; (SL hóa đơn &times; Quy đổi nhập)</li>
+              <li><strong>Giá bán (*)</strong> = Giá vốn &times; (1 + % Lãi &divide; 100), làm tròn theo Bước làm tròn</li>
+              <li><strong>Đơn giá quy đổi</strong> = Giá bán (*) &times; SL chuyển đổi (vd: Vỉ 10 &rarr; Hộp 100)</li>
+              <li id="formula-reg-price-line"><strong>Giá đăng ký</strong> = Cột Đơn giá (Unit price) trên hóa đơn</li>
+            </ul>
+            <div id="pricing-preview-box" class="formula-preview"></div>
+          </div>
         </div>
 
         <div class="card">

@@ -113,8 +113,12 @@ def run_windows_ocr(image_path: Path) -> list[OcrWord]:
         parsed = json.loads(raw_out)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Windows OCR returned invalid JSON output: {raw_out[:200]}") from exc
+    if parsed is None:
+        return []
     if isinstance(parsed, dict):
         parsed = [parsed]
+    if not isinstance(parsed, list):
+        raise RuntimeError(f"Windows OCR returned unexpected JSON type: {type(parsed).__name__}")
     return [
         OcrWord(
             text=str(item["text"]),
@@ -124,6 +128,7 @@ def run_windows_ocr(image_path: Path) -> list[OcrWord]:
             h=float(item["h"]),
         )
         for item in parsed
+        if isinstance(item, dict) and "text" in item
     ]
 
 
@@ -174,15 +179,20 @@ def _rotate_gray_small_angle(gray_img: np.ndarray, angle_deg: float) -> np.ndarr
 
 
 def _prepare_ocr_gray(pil_img: Image.Image) -> np.ndarray:
-    """Apply CLAHE contrast enhancement, upscale small text, and deskew tilted table scans."""
+    """Apply CLAHE contrast enhancement, upscale small text within Windows OCR limits, and deskew."""
     rgb = np.array(pil_img.convert("RGB"))
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
-    # Upscale 1.5x for 1800-2600px images, or 2x for smaller images, capped around 4200px.
+    # Upscale 1.5x for 1800-2600px images, or 2x for smaller images, capped at 3840px for Windows 10 OcrEngine.
     h, w = clahe.shape
-    scale = 2.0 if w < 1800 else (1.5 if w < 3000 else 1.0)
-    if scale > 1.0:
+    raw_scale = 2.0 if w < 1800 else (1.5 if w < 3000 else 1.0)
+    max_dim = max(h, w)
+    scale = min(raw_scale, 3840.0 / max_dim) if max_dim > 0 else 1.0
+    if scale > 1.05:
         clahe = cv2.resize(clahe, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    elif max_dim > 3840:
+        down_scale = 3840.0 / max_dim
+        clahe = cv2.resize(clahe, None, fx=down_scale, fy=down_scale, interpolation=cv2.INTER_AREA)
     skew_angle = _detect_table_skew_angle(clahe)
     return _rotate_gray_small_angle(clahe, skew_angle)
 
@@ -791,10 +801,13 @@ def _ocr_product_name_cells(
         rgb = np.array(img.convert("RGB"))
     green = rgb[:, :, 1]
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(green)
-    if clahe.shape != gray_shape:
+    if clahe.shape != gray_shape and gray_shape[0] > 0 and gray_shape[1] > 0:
         clahe = cv2.resize(clahe, (gray_shape[1], gray_shape[0]), interpolation=cv2.INTER_CUBIC)
     skew_angle = _detect_table_skew_angle(clahe)
     clahe = _rotate_gray_small_angle(clahe, skew_angle)
+
+    if clahe.shape[0] < 20 or clahe.shape[1] < 40:
+        return ["" for _ in bands]
 
     x1 = max(0, int(x_left_raw) + (5 if (x_right_raw - x_left_raw) > 150 else 2))
     x2 = min(clahe.shape[1], int(x_right_raw) - (5 if (x_right_raw - x_left_raw) > 150 else 2))
@@ -804,36 +817,53 @@ def _ocr_product_name_cells(
     cell_scale = 1.6 if median_word_h < 50.0 else 1.0
     target_w = max(40, int((x2 - x1) * cell_scale))
     gap = 60
-    strip_parts: list[np.ndarray] = [np.full((30, target_w), 255, dtype=np.uint8)]
-    y_ranges: list[tuple[int, int]] = []
-    cur_y = 30
+    max_strip_h = 3500
+    crops: list[np.ndarray] = []
 
     for idx, band in enumerate(bands):
         top = int(band.y_min - 18) if idx == 0 else int((bands[idx - 1].y_max + band.y_min) / 2.0)
         bot = int(band.y_max + 45) if idx == len(bands) - 1 else int((band.y_max + bands[idx + 1].y_min) / 2.0)
         top = max(0, min(clahe.shape[0] - 20, top))
         bot = min(clahe.shape[0], max(top + 20, bot))
-        crop = _remove_table_lines_from_cell(clahe[top:bot, x1:x2])
+        raw_crop = clahe[top:bot, x1:x2]
+        if raw_crop.size == 0:
+            crops.append(np.full((20, target_w), 255, dtype=np.uint8))
+            continue
+        crop = _remove_table_lines_from_cell(raw_crop)
         if cell_scale > 1.0:
             crop = cv2.resize(
                 crop,
                 (target_w, max(12, int(crop.shape[0] * cell_scale))),
                 interpolation=cv2.INTER_CUBIC,
             )
-        strip_parts.append(crop)
-        y_ranges.append((cur_y, cur_y + crop.shape[0]))
-        cur_y += crop.shape[0]
-        strip_parts.append(np.full((gap, target_w), 255, dtype=np.uint8))
-        cur_y += gap
+        crops.append(crop)
 
-    strip = np.vstack(strip_parts)
-    strip_words = _ocr_from_gray(strip)
     results: list[str] = []
-    for ys, ye in y_ranges:
-        cell_words = [w for w in strip_words if ys - 5 <= (w.y + w.h / 2.0) <= ye + 5]
-        cell_rows = group_words_into_rows(cell_words)
-        text = " ".join(" ".join(w.text for w in cr) for cr in cell_rows).strip()
-        results.append(text)
+    batch_start = 0
+    while batch_start < len(crops):
+        strip_parts: list[np.ndarray] = [np.full((30, target_w), 255, dtype=np.uint8)]
+        y_ranges: list[tuple[int, int]] = []
+        cur_y = 30
+        batch_end = batch_start
+        while batch_end < len(crops):
+            c = crops[batch_end]
+            if batch_end > batch_start and cur_y + c.shape[0] + gap > max_strip_h:
+                break
+            strip_parts.append(c)
+            y_ranges.append((cur_y, cur_y + c.shape[0]))
+            cur_y += c.shape[0]
+            strip_parts.append(np.full((gap, target_w), 255, dtype=np.uint8))
+            cur_y += gap
+            batch_end += 1
+
+        strip = np.vstack(strip_parts)
+        strip_words = _ocr_from_gray(strip)
+        for ys, ye in y_ranges:
+            cell_words = [w for w in strip_words if ys - 5 <= (w.y + w.h / 2.0) <= ye + 5]
+            cell_rows = group_words_into_rows(cell_words)
+            text = " ".join(" ".join(w.text for w in cr) for cr in cell_rows).strip()
+            results.append(text)
+        batch_start = batch_end
     return results
 
 

@@ -10,6 +10,7 @@ KeyStatus = Literal["active", "rate_limited", "exhausted", "invalid"]
 MatchTier = Literal["tier1_cache", "tier2_dav", "tier3_ai", "manual"]
 RowColor = Literal["green", "yellow", "red"]
 InvoiceStatus = Literal["draft", "exported"]
+RegistrationPriceSource = Literal["invoice_unit_price", "cost_per_unit", "dav_or_zero"]
 
 
 class SettingsData(BaseModel):
@@ -20,6 +21,7 @@ class SettingsData(BaseModel):
     default_profit_percent: float = Field(ge=0.0, le=500.0)
     price_rounding_step: int = Field(ge=1, le=100000)
     default_dosage_rule: str = Field(min_length=1)
+    registration_price_source: RegistrationPriceSource = "invoice_unit_price"
     gemini_model: str = Field(min_length=1)
     groq_model: str = Field(min_length=1)
     openrouter_model: str = Field(min_length=1)

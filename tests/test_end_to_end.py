@@ -107,12 +107,14 @@ def test_full_api_dav_enrichment_edit_profit_and_excel_export(tmp_path: Path) ->
             "default_profit_percent": 30.0,
             "price_rounding_step": 500,
             "default_dosage_rule": "HDSD",
+            "registration_price_source": "invoice_unit_price",
             "gemini_model": "gemini-2.5-flash",
             "groq_model": "meta-llama/llama-4-scout-17b-16e-instruct",
             "openrouter_model": "google/gemini-2.0-flash-exp:free",
         },
     )
     assert settings_res.status_code == 200
+    assert settings_res.json()["registration_price_source"] == "invoice_unit_price"
 
     key_res = client.post(
         "/api/keys",
@@ -212,6 +214,8 @@ def test_full_api_dav_enrichment_edit_profit_and_excel_export(tmp_path: Path) ->
     assert computed_total == 625000.0
     assert enriched_items[0].match_tier == "tier2_dav"
     assert enriched_items[0].medcomm.ma_duoc_quoc_gia == "DQG00001234"
+    assert enriched_items[0].medcomm.gia_dang_ky == 100000.0
+    assert enriched_items[1].medcomm.gia_dang_ky == 2000.0
     assert enriched_items[0].medcomm.lieu_dung == "HDSD"
     assert enriched_items[0].row_color == "yellow"
     assert enriched_items[1].row_color == "yellow"
@@ -257,11 +261,13 @@ def test_full_api_dav_enrichment_edit_profit_and_excel_export(tmp_path: Path) ->
     ws = wb.worksheets[0]
     assert ws.cell(2, 1).value == "Dược phẩm"
     assert ws.cell(2, 2).value == "DQG00001234"
+    assert ws.cell(2, 10).value == 100000.0
     assert ws.cell(2, 11).value == 1500.0
     assert ws.cell(2, 14).value == "15000-150000"
     assert ws.cell(3, 1).value == "Vật tư y tế"
     assert ws.cell(3, 5).value == "Bơm tiêm 5ml"
     assert ws.cell(3, 9).value == "Cái"
+    assert ws.cell(3, 10).value == 2000.0
     assert ws.cell(4, 1).value is None  # Template sample row 4 was cleared
 
     # 5. Subsequent scan of same item hits Tier-1 cache (green)
@@ -727,3 +733,48 @@ def test_product_name_short_name_and_strict_dav_matching(tmp_path: Path) -> None
     assert enriched[5].medcomm.ten_san_pham == "Dung dịch Milian"
     assert enriched[5].medcomm.so_dang_ky == "893100928124"
     assert enriched[5].medcomm.ten_viet_tat == ""
+    assert enriched[5].medcomm.gia_dang_ky == 100000.0
+
+    # Verify the three registration_price_source modes deterministically
+    from app.services.enrichment import resolve_registration_price
+
+    assert resolve_registration_price("invoice_unit_price", 65714.0, 690.0, 1200.0) == 65714.0
+    assert resolve_registration_price("cost_per_unit", 65714.0, 690.0, 1200.0) == 690.0
+    assert resolve_registration_price("dav_or_zero", 65714.0, 690.0, 1200.0) == 1200.0
+    assert resolve_registration_price("dav_or_zero", 65714.0, 690.0, None) == 0.0
+
+
+def test_truncated_image_returns_400_and_tall_invoice_scans_cleanly(tmp_path: Path) -> None:
+    workspace = _setup_workspace(tmp_path)
+    app = create_app(workspace)
+    client = TestClient(app)
+
+    # 1. Truncated JPEG must fail cleanly with HTTP 400 (never unhandled 500)
+    valid_jpeg = _make_jpeg_bytes(400, 300)
+    truncated_jpeg = valid_jpeg[: len(valid_jpeg) // 2]
+    bad_res = client.post(
+        "/api/invoices/scan",
+        files={"files": ("broken_zalo.jpg", truncated_jpeg, "image/jpeg")},
+    )
+    assert bad_res.status_code == 400
+    assert "broken_zalo.jpg" in bad_res.json()["detail"]
+
+    # 2. Tall portrait invoice (>2400px, >20 rows) must stay within OCR dimension limits and scan cleanly
+    tall_img = Image.new("RGB", (1600, 2600), "white")
+    draw = ImageDraw.Draw(tall_img)
+    font = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 22)
+    draw.text((40, 30), "CONG TY DUOC PHAM TEST", fill="black", font=font)
+    draw.text((40, 80), "STT  Ten hang hoa              Lo       HD       DVT   SL    Don gia    Thanh tien", fill="black", font=font)
+    for idx in range(1, 23):
+        y = 130 + idx * 95
+        draw.text((40, y), f"{idx}    AMOX 500 V/10 H/100      LOT{idx}    12/2028  Hop   2     50000      100000", fill="black", font=font)
+    buf = BytesIO()
+    tall_img.save(buf, format="JPEG")
+    tall_res = client.post(
+        "/api/invoices/scan",
+        files={"files": ("tall_invoice.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert tall_res.status_code == 200
+    scanned_items = tall_res.json()["invoices"][0]["items"]
+    assert len(scanned_items) >= 20
+    assert scanned_items[0]["medcomm"]["gia_dang_ky"] == 50000.0
